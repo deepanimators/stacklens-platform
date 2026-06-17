@@ -1,0 +1,83 @@
+{
+  "source": "tilster-logs",
+  "sourceDoc": "/Users/deepak/Downloads/tilster-logs/Stacklens AI - Common Errors  Suggestions_Updated_12062026.docx",
+  "createdFor": "StackLens training upload",
+  "records": [
+    {
+      "error": "Printer=The native OpenPort function failed",
+      "errorType": "Printer Device",
+      "severity": "medium",
+      "category": "Printer Device",
+      "suggestion": "Definition: The kiosk application or printer service could not establish communication with the printer port. The printer may be unreachable, disconnected, powered off, or blocked by driver/port issues.\nRoot cause: The kiosk failed to communicate with the printer because the printer port is unavailable or incorrect, or the printer driver/port communication failed.\nTroubleshooting: Verify printer power and connectivity. Restart the printer and kiosk. Confirm the printer is detected in Windows. Restart the Print Spooler service. Validate printer port mapping. Run a Windows test print outside the kiosk application.",
+      "matchedLogs": []
+    },
+    {
+      "error": "POS error - 403 client error",
+      "errorType": "POS Authentication",
+      "severity": "high",
+      "category": "POS Authentication",
+      "suggestion": "Definition: Oracle Simphony returned HTTP 403 Forbidden. The request reached the server, but the server refused to authorize it.\nRoot cause: Invalid authentication token, insufficient permissions, endpoint access restriction, or IP/network allowlist restriction.\nTroubleshooting: Verify API credentials and authentication tokens. Validate endpoint configuration with onsite/store support. Confirm network and IP accessibility to the POS host and port. Update the correct API credentials, restart tomcat7, verify the menu loads, and place a test order.",
+      "matchedLogs": []
+    },
+    {
+      "error": "INVALID ORDER VALUE MEAL - NOT ENOUGH ITEMS",
+      "errorType": "POS Menu Configuration",
+      "severity": "high",
+      "category": "POS Menu Configuration",
+      "suggestion": "Definition: During order validation or tax calculation, Xenial determined that a meal/combo item did not contain all required components. The POS expected PLU 3001010 or an equivalent required component, but it was missing from the order.\nRoot cause: Missing required meal component, incorrect menu configuration, missing/incorrect PLU mapping, menu sync issue, or product availability issue.\nTroubleshooting: Identify which item corresponds to PLU 3001010. Validate the combo configuration and required selections. Compare with working stores. Review product availability in Kiosk Admin Portal or the menu tool. Ask the store to verify that the correct PLU is updated and enabled on the POS.",
+      "matchedLogs": [
+        {
+          "file": "/Users/deepak/Downloads/tilster-logs/transactions.log.2026-06-10_Err1_0612_BK-30080",
+          "storeId": "30080",
+          "count": 15,
+          "firstLine": 4693
+        }
+      ]
+    },
+    {
+      "error": "Message: {Header.CheckEmployeeRef=[value must be greater than 0]}",
+      "errorType": "POS Employee Configuration",
+      "severity": "high",
+      "category": "POS Employee Configuration",
+      "suggestion": "Definition: The kiosk sent a Calculate Totals request to Oracle Simphony with an invalid or missing CheckEmployeeRef value. Simphony expects this employee reference to be a positive numeric value greater than 0.\nRoot cause: Missing or incorrect employee mapping. The kiosk may have checkEmployeeRef set to -1, 0, null, blank, or another invalid employee reference, or it may be unable to retrieve the configured employee ID.\nTroubleshooting: Review the employee ID configured in current.config.json on the kiosk and compare it with the onboarding file. Verify with the store whether the employee ID configured by Tillster is correct. If correct, ask the store or Oracle Simphony Support to verify employee configuration and check for recent menu deployments, employee cleanup, or changes that removed the employee ID.",
+      "matchedLogs": [
+        {
+          "file": "/Users/deepak/Downloads/tilster-logs/transactions.log_06.12.2026_Err2_PLK-13753.txt",
+          "storeId": "13753",
+          "count": 30,
+          "firstLine": 9
+        }
+      ]
+    },
+    {
+      "error": "MicrosSimphony Connection refused: connect",
+      "errorType": "POS Connectivity",
+      "severity": "high",
+      "category": "POS Connectivity",
+      "suggestion": "Definition: The kiosk or Micros Simphony API attempted to connect to the service that provides location/store information, but the target server actively refused the connection. This means the destination was reachable, but no service was listening on the target port or the service rejected the connection.\nRoot cause: Simphony API not running, integration service offline, firewall blocking the connection, or network/service connectivity issue.\nTroubleshooting: Treat this as likely Oracle Simphony/API-side until proven otherwise. Identify the target server and port. Verify network connectivity and port reachability. Review firewall rules. Verify API/service status. Review server/API logs and restart the relevant services if required.",
+      "matchedLogs": [
+        {
+          "file": "/Users/deepak/Downloads/tilster-logs/web-service_06.09.2026_Err3_PLK-13808.txt",
+          "storeId": "13808",
+          "count": 83,
+          "firstLine": 429
+        }
+      ]
+    },
+    {
+      "error": "CARD_AUTHORIZATION_FAILED",
+      "errorType": "Payment Authorization",
+      "severity": "medium",
+      "category": "Payment Authorization",
+      "suggestion": "Definition: The payment authorization request reached the processor, but the transaction was declined because the card account number was invalid. The processor or issuing bank could not validate the card number.\nRoot cause: Invalid card number, damaged or expired card, payment gateway validation failure, or EMV/pinpad communication issue.\nTroubleshooting: Determine whether the failure is isolated to one customer/card/kiosk. Ask the customer to try another valid card. Review payment logs to confirm card data was transmitted. Verify pinpad USB/COM communication. If other cards work, treat it as card-specific. If repeated across cards or kiosks, escalate payment device/gateway investigation.",
+      "matchedLogs": [
+        {
+          "file": "/Users/deepak/Downloads/tilster-logs/device-service_06.12.2026_Err4_BK-13769.txt",
+          "storeId": "13769",
+          "count": 4,
+          "firstLine": 137
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+{
+    "compilerOptions": {
+        "target": "ESNext",
+        "module": "ESNext",
+        "moduleResolution": "Node",
+        "lib": [
+            "ESNext"
+        ],
+        "strict": false,
+        "noEmit": true,
+        "esModuleInterop": true,
+        "skipLibCheck": true,
+        "forceConsistentCasingInFileNames": true,
+        "baseUrl": ".",
+        "paths": {
+            "@/*": [
+                "./src/*"
+            ],
+            "@shared/*": [
+                "../../packages/shared/src/*.ts",
+                "../../packages/shared/src/*"
+            ],
+            "@shared/schema": [
+                "../../packages/shared/src/schema.ts"
+            ],
+            "@database/*": [
+                "../../packages/database/*"
+            ]
+        }
+    },
+    "include": [
+        "src"
+    ]
+}

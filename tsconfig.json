@@ -1,0 +1,55 @@
+{
+  "include": [
+    "apps/web/src/**/*",
+    "apps/api/src/**/*",
+    "packages/shared/**/*",
+    "packages/database/**/*",
+    "tests/**/*"
+  ],
+  "exclude": [
+    "node_modules",
+    "build",
+    "dist",
+    "**/*.test.ts"
+  ],
+  "compilerOptions": {
+    "incremental": true,
+    "tsBuildInfoFile": "./node_modules/typescript/tsbuildinfo",
+    "noEmit": true,
+    "module": "ESNext",
+    "strict": false,
+    "skipLibCheck": true,
+    "noUnusedLocals": false,
+    "noUnusedParameters": false,
+    "noImplicitAny": false,
+    "strictNullChecks": false,
+    "lib": [
+      "esnext",
+      "dom",
+      "dom.iterable"
+    ],
+    "jsx": "preserve",
+    "esModuleInterop": true,
+    "allowImportingTsExtensions": true,
+    "moduleResolution": "bundler",
+    "baseUrl": ".",
+    "types": [
+      "node",
+      "vite/client"
+    ],
+    "paths": {
+      "@/*": [
+        "./apps/web/src/*"
+      ],
+      "@shared/*": [
+        "./packages/shared/src/*"
+      ],
+      "@database/*": [
+        "./packages/database/*"
+      ],
+      "@api/*": [
+        "./apps/api/src/*"
+      ]
+    }
+  }
+}

@@ -1,0 +1,354 @@
+@import url("https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&display=swap");
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  /* StackLens AI Theme - Light Mode */
+  --background: hsl(210, 40%, 98%);
+  --foreground: hsl(222, 84%, 4.9%);
+  --muted: hsl(210, 40%, 96%);
+  --muted-foreground: hsl(215, 16%, 42%);
+  --popover: hsl(0, 0%, 100%);
+  --popover-foreground: hsl(222, 84%, 4.9%);
+  --card: hsl(0, 0%, 100%);
+  --card-foreground: hsl(222, 84%, 4.9%);
+  --border: hsl(214, 32%, 91%);
+  --input: hsl(214, 32%, 91%);
+  --primary: hsl(221, 83%, 53%);
+  --primary-foreground: hsl(210, 40%, 98%);
+  --secondary: hsl(186, 100%, 41%);
+  --secondary-foreground: hsl(210, 40%, 98%);
+  --accent: hsl(210, 40%, 96%);
+  --accent-foreground: hsl(222, 84%, 4.9%);
+  --destructive: hsl(0, 84%, 60%);
+  --destructive-foreground: hsl(210, 40%, 98%);
+  --ring: hsl(221, 83%, 53%);
+  --radius: 0.75rem;
+
+  /* StackLens AI Custom Colors */
+  --stacklens-primary: hsl(221, 83%, 53%);
+  --stacklens-secondary: hsl(186, 100%, 41%);
+  --stacklens-surface: hsl(217, 33%, 17%);
+  --stacklens-surface-variant: hsl(215, 28%, 23%);
+  --stacklens-dark: hsl(222, 47%, 11%);
+  --critical: hsl(0, 84%, 60%);
+  --high: hsl(25, 95%, 53%);
+  --medium: hsl(45, 93%, 47%);
+  --low: hsl(142, 71%, 45%);
+  --success: hsl(142, 71%, 45%);
+  --warning: hsl(25, 95%, 53%);
+  --error: hsl(0, 84%, 60%);
+  --info: hsl(221, 83%, 53%);
+}
+
+.dark {
+  /* StackLens AI Theme - Dark Mode */
+  --background: hsl(222, 47%, 11%);
+  --foreground: hsl(210, 40%, 98%);
+  --muted: hsl(217, 33%, 17%);
+  --muted-foreground: hsl(215, 20%, 65%);
+  --popover: hsl(217, 33%, 17%);
+  --popover-foreground: hsl(210, 40%, 98%);
+  --card: hsl(217, 33%, 17%);
+  --card-foreground: hsl(210, 40%, 98%);
+  --border: hsl(215, 28%, 23%);
+  --input: hsl(215, 28%, 23%);
+  --primary: hsl(221, 83%, 53%);
+  --primary-foreground: hsl(210, 40%, 98%);
+  --secondary: hsl(186, 100%, 41%);
+  --secondary-foreground: hsl(210, 40%, 98%);
+  --accent: hsl(215, 28%, 23%);
+  --accent-foreground: hsl(210, 40%, 98%);
+  --destructive: hsl(0, 84%, 60%);
+  --destructive-foreground: hsl(210, 40%, 98%);
+  --ring: hsl(221, 83%, 53%);
+  --radius: 0.75rem;
+  --font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+    sans-serif;
+}
+
+/* Base styles */
+body {
+  font-family: var(--font-family);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* StackLens AI Custom styles */
+.stacklens-gradient {
+  background: linear-gradient(
+    135deg,
+    hsl(var(--stacklens-primary)) 0%,
+    hsl(var(--stacklens-secondary)) 100%
+  );
+}
+
+.stacklens-text-gradient {
+  background: linear-gradient(
+    135deg,
+    hsl(var(--stacklens-primary)) 0%,
+    hsl(var(--stacklens-secondary)) 100%
+  );
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  background-clip: text;
+}
+
+@layer base {
+  * {
+    @apply border-[color:var(--border)];
+  }
+
+  body {
+    @apply font-sans antialiased bg-background text-foreground;
+  }
+}
+
+/* Custom theme classes */
+/* Smooth theme transition when user manually changes theme */
+.theme-transition,
+.theme-transition *,
+.theme-transition *::before,
+.theme-transition *::after {
+  transition: 
+    background-color 0.3s ease-in-out,
+    color 0.3s ease-in-out,
+    border-color 0.3s ease-in-out,
+    box-shadow 0.3s ease-in-out !important;
+}
+
+/* Prevent flashing on initial load */
+html {
+  background-color: var(--background);
+  color: var(--foreground);
+}
+.theme-dark {
+  --background: var(--dark);
+  --card: var(--surface);
+  --card-foreground: hsl(0, 0%, 98%);
+  --muted: var(--surface-variant);
+  --border: var(--surface-variant);
+  --input: var(--surface-variant);
+  --foreground: hsl(0, 0%, 98%);
+  --muted-foreground: hsl(0, 0%, 65%);
+  --popover: var(--surface);
+  --popover-foreground: hsl(0, 0%, 98%);
+  --secondary: var(--surface-variant);
+  --secondary-foreground: hsl(0, 0%, 98%);
+  --accent: var(--surface-variant);
+  --accent-foreground: hsl(0, 0%, 98%);
+}
+
+/* Severity color classes */
+.severity-critical {
+  color: var(--critical);
+}
+
+.severity-high {
+  color: var(--high);
+}
+
+.severity-medium {
+  color: var(--medium);
+}
+
+.severity-low {
+  color: var(--low);
+}
+
+.bg-severity-critical {
+  background-color: hsl(0, 84%, 60%, 0.1);
+  color: var(--critical);
+}
+
+.bg-severity-high {
+  background-color: hsl(25, 95%, 53%, 0.1);
+  color: var(--high);
+}
+
+.bg-severity-medium {
+  background-color: hsl(45, 93%, 47%, 0.1);
+  color: var(--medium);
+}
+
+.bg-severity-low {
+  background-color: hsl(142, 71%, 45%, 0.1);
+  color: var(--low);
+}
+
+/* Custom scrollbar */
+::-webkit-scrollbar {
+  width: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--muted);
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--muted-foreground);
+}
+
+/* Loading animation */
+.loading-spinner {
+  animation: spin 1s linear infinite;
+}
+
+@keyframes spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Fade in animation */
+.fade-in {
+  animation: fadeIn 0.3s ease-in-out;
+}
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* Pulse animation for live updates */
+.pulse-success {
+  animation: pulseSuccess 2s infinite;
+}
+
+@keyframes pulseSuccess {
+  0% {
+    box-shadow: 0 0 0 0 rgba(76, 175, 80, 0.7);
+  }
+  70% {
+    box-shadow: 0 0 0 10px rgba(76, 175, 80, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(76, 175, 80, 0);
+  }
+}
+
+/* Custom table styles */
+.error-table {
+  --table-border: var(--border);
+}
+
+.error-table th {
+  background-color: var(--muted);
+  color: var(--muted-foreground);
+  font-weight: 500;
+}
+
+.error-table td {
+  border-bottom: 1px solid var(--table-border);
+}
+
+.error-table tr:hover {
+  background-color: var(--accent);
+}
+
+/* Modal backdrop */
+.modal-backdrop {
+  background-color: rgba(0, 0, 0, 0.5);
+  backdrop-filter: blur(4px);
+}
+
+/* Progress bar styles */
+.progress-bar {
+  background: linear-gradient(90deg, var(--primary), var(--info));
+  transition: width 0.3s ease;
+}
+
+/* Code block styles */
+.code-block {
+  background-color: var(--dark);
+  color: var(--foreground);
+  font-family: "Roboto Mono", monospace;
+  font-size: 0.875rem;
+  line-height: 1.5;
+  padding: 1rem;
+  border-radius: 0.5rem;
+  overflow-x: auto;
+}
+
+/* Syntax highlighting */
+.code-block .keyword {
+  color: hsl(207, 90%, 54%);
+}
+
+.code-block .string {
+  color: hsl(142, 71%, 45%);
+}
+
+.code-block .comment {
+  color: hsl(0, 0%, 65%);
+  font-style: italic;
+}
+
+/* Stats card gradient backgrounds */
+.stats-card-info {
+  background: linear-gradient(135deg, var(--info), hsl(207, 90%, 64%));
+}
+
+.stats-card-error {
+  background: linear-gradient(135deg, var(--error), hsl(0, 84%, 70%));
+}
+
+.stats-card-critical {
+  background: linear-gradient(135deg, var(--critical), hsl(0, 84%, 70%));
+}
+
+.stats-card-success {
+  background: linear-gradient(135deg, var(--success), hsl(142, 71%, 55%));
+}
+
+/* Responsive design helpers */
+@media (max-width: 768px) {
+  .mobile-stack {
+    flex-direction: column;
+  }
+
+  .mobile-full {
+    width: 100%;
+  }
+
+  .mobile-hidden {
+    display: none;
+  }
+}
+
+/* Layout transition styles */
+.min-h-screen {
+  transition: all 0.3s ease-in-out;
+}
+
+/* Sidebar and main content layout transition */
+[class*="flex"] {
+  transition: width 0.3s ease-in-out, margin 0.3s ease-in-out;
+}
+
+/* Print styles */
+@media print {
+  .no-print {
+    display: none;
+  }
+
+  .print-break {
+    page-break-before: always;
+  }
+}

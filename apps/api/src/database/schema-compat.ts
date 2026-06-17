@@ -1,0 +1,217 @@
+import { pool } from "./db.js";
+
+const COMPATIBILITY_STATEMENTS = [
+  `
+    CREATE TABLE IF NOT EXISTS jira_integration_config (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      jira_host TEXT,
+      jira_project_key TEXT,
+      jira_user_email TEXT,
+      jira_api_token TEXT,
+      is_active BOOLEAN DEFAULT TRUE,
+      updated_at TIMESTAMP DEFAULT NOW()
+    )
+  `,
+  `
+    ALTER TABLE IF EXISTS jira_integration_config
+      ADD COLUMN IF NOT EXISTS jira_host TEXT,
+      ADD COLUMN IF NOT EXISTS jira_project_key TEXT,
+      ADD COLUMN IF NOT EXISTS jira_user_email TEXT,
+      ADD COLUMN IF NOT EXISTS jira_api_token TEXT,
+      ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE,
+      ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT NOW()
+  `,
+  `
+    CREATE TABLE IF NOT EXISTS confluence_integration_config (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      confluence_host TEXT NOT NULL,
+      confluence_space_key TEXT NOT NULL,
+      confluence_user_email TEXT NOT NULL,
+      confluence_api_token TEXT NOT NULL,
+      is_active BOOLEAN DEFAULT TRUE,
+      updated_at TIMESTAMP DEFAULT NOW()
+    )
+  `,
+  `
+    ALTER TABLE IF EXISTS confluence_integration_config
+      ADD COLUMN IF NOT EXISTS confluence_host TEXT,
+      ADD COLUMN IF NOT EXISTS confluence_space_key TEXT,
+      ADD COLUMN IF NOT EXISTS confluence_user_email TEXT,
+      ADD COLUMN IF NOT EXISTS confluence_api_token TEXT,
+      ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE,
+      ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT NOW()
+  `,
+  `
+    CREATE TABLE IF NOT EXISTS slack_integration_config (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      slack_webhook_url TEXT,
+      slack_bot_token TEXT,
+      slack_workspace_id TEXT,
+      default_channel TEXT,
+      is_active BOOLEAN DEFAULT TRUE,
+      updated_at TIMESTAMP DEFAULT NOW()
+    )
+  `,
+  `
+    ALTER TABLE IF EXISTS slack_integration_config
+      ADD COLUMN IF NOT EXISTS slack_webhook_url TEXT,
+      ADD COLUMN IF NOT EXISTS slack_bot_token TEXT,
+      ADD COLUMN IF NOT EXISTS slack_workspace_id TEXT,
+      ADD COLUMN IF NOT EXISTS default_channel TEXT,
+      ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE,
+      ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT NOW()
+  `,
+  `
+    CREATE TABLE IF NOT EXISTS pagerduty_integration_config (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      routing_key TEXT NOT NULL,
+      integration_key TEXT,
+      rest_api_key TEXT,
+      region TEXT DEFAULT 'US',
+      is_active BOOLEAN DEFAULT TRUE,
+      updated_at TIMESTAMP DEFAULT NOW()
+    )
+  `,
+  `
+    ALTER TABLE IF EXISTS pagerduty_integration_config
+      ADD COLUMN IF NOT EXISTS routing_key TEXT,
+      ADD COLUMN IF NOT EXISTS integration_key TEXT,
+      ADD COLUMN IF NOT EXISTS rest_api_key TEXT,
+      ADD COLUMN IF NOT EXISTS region TEXT DEFAULT 'US',
+      ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE,
+      ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT NOW()
+  `,
+  `
+    CREATE TABLE IF NOT EXISTS external_sync_log (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER REFERENCES users(id),
+      source TEXT NOT NULL,
+      status TEXT NOT NULL,
+      records_fetched INTEGER DEFAULT 0,
+      pairs_extracted INTEGER DEFAULT 0,
+      pairs_saved INTEGER DEFAULT 0,
+      vector_indexed BOOLEAN DEFAULT FALSE,
+      error_message TEXT,
+      metadata JSONB,
+      started_at TIMESTAMP DEFAULT NOW(),
+      completed_at TIMESTAMP
+    )
+  `,
+  `
+    ALTER TABLE IF EXISTS external_sync_log
+      ADD COLUMN IF NOT EXISTS user_id INTEGER REFERENCES users(id),
+      ADD COLUMN IF NOT EXISTS source TEXT,
+      ADD COLUMN IF NOT EXISTS status TEXT,
+      ADD COLUMN IF NOT EXISTS records_fetched INTEGER DEFAULT 0,
+      ADD COLUMN IF NOT EXISTS pairs_extracted INTEGER DEFAULT 0,
+      ADD COLUMN IF NOT EXISTS pairs_saved INTEGER DEFAULT 0,
+      ADD COLUMN IF NOT EXISTS vector_indexed BOOLEAN DEFAULT FALSE,
+      ADD COLUMN IF NOT EXISTS error_message TEXT,
+      ADD COLUMN IF NOT EXISTS metadata JSONB,
+      ADD COLUMN IF NOT EXISTS started_at TIMESTAMP DEFAULT NOW(),
+      ADD COLUMN IF NOT EXISTS completed_at TIMESTAMP
+  `,
+  `
+    CREATE TABLE IF NOT EXISTS ai_response_evaluations (
+      id SERIAL PRIMARY KEY,
+      request_id TEXT NOT NULL UNIQUE,
+      error_id INTEGER REFERENCES error_logs(id),
+      response_type TEXT NOT NULL DEFAULT 'suggestion',
+      source_used TEXT NOT NULL,
+      input_hash TEXT NOT NULL,
+      input_text TEXT,
+      response_json JSONB NOT NULL,
+      matched_reference_ids JSONB,
+      reference_text TEXT,
+      retrieval_similarity REAL,
+      confidence REAL,
+      latency_ms INTEGER,
+      token_precision REAL,
+      token_recall REAL,
+      token_f1 REAL,
+      label_precision REAL,
+      label_recall REAL,
+      label_f1 REAL,
+      semantic_similarity REAL,
+      evaluation_status TEXT NOT NULL DEFAULT 'pending_feedback',
+      feedback_id INTEGER REFERENCES suggestion_feedback(id),
+      metadata JSONB,
+      created_at TIMESTAMP DEFAULT NOW(),
+      updated_at TIMESTAMP DEFAULT NOW()
+    )
+  `,
+  `
+    ALTER TABLE IF EXISTS ai_response_evaluations
+      ADD COLUMN IF NOT EXISTS request_id TEXT,
+      ADD COLUMN IF NOT EXISTS error_id INTEGER REFERENCES error_logs(id),
+      ADD COLUMN IF NOT EXISTS response_type TEXT DEFAULT 'suggestion',
+      ADD COLUMN IF NOT EXISTS source_used TEXT,
+      ADD COLUMN IF NOT EXISTS input_hash TEXT,
+      ADD COLUMN IF NOT EXISTS input_text TEXT,
+      ADD COLUMN IF NOT EXISTS response_json JSONB,
+      ADD COLUMN IF NOT EXISTS matched_reference_ids JSONB,
+      ADD COLUMN IF NOT EXISTS reference_text TEXT,
+      ADD COLUMN IF NOT EXISTS retrieval_similarity REAL,
+      ADD COLUMN IF NOT EXISTS confidence REAL,
+      ADD COLUMN IF NOT EXISTS latency_ms INTEGER,
+      ADD COLUMN IF NOT EXISTS token_precision REAL,
+      ADD COLUMN IF NOT EXISTS token_recall REAL,
+      ADD COLUMN IF NOT EXISTS token_f1 REAL,
+      ADD COLUMN IF NOT EXISTS label_precision REAL,
+      ADD COLUMN IF NOT EXISTS label_recall REAL,
+      ADD COLUMN IF NOT EXISTS label_f1 REAL,
+      ADD COLUMN IF NOT EXISTS semantic_similarity REAL,
+      ADD COLUMN IF NOT EXISTS evaluation_status TEXT DEFAULT 'pending_feedback',
+      ADD COLUMN IF NOT EXISTS feedback_id INTEGER REFERENCES suggestion_feedback(id),
+      ADD COLUMN IF NOT EXISTS metadata JSONB,
+      ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT NOW(),
+      ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT NOW()
+  `,
+  `
+    CREATE TABLE IF NOT EXISTS jira_tickets (
+      id SERIAL PRIMARY KEY,
+      ticket_key TEXT NOT NULL UNIQUE,
+      jira_id TEXT UNIQUE,
+      error_log_id INTEGER,
+      automation_id INTEGER,
+      title TEXT NOT NULL,
+      description TEXT,
+      severity TEXT NOT NULL,
+      jira_severity TEXT,
+      status TEXT NOT NULL DEFAULT 'open',
+      created_by INTEGER REFERENCES users(id),
+      detected_at TIMESTAMP NOT NULL,
+      created_at TIMESTAMP DEFAULT NOW(),
+      updated_at TIMESTAMP DEFAULT NOW()
+    )
+  `,
+  `
+    ALTER TABLE IF EXISTS jira_tickets
+      ADD COLUMN IF NOT EXISTS jira_id TEXT,
+      ADD COLUMN IF NOT EXISTS error_log_id INTEGER,
+      ADD COLUMN IF NOT EXISTS automation_id INTEGER,
+      ADD COLUMN IF NOT EXISTS jira_severity TEXT,
+      ADD COLUMN IF NOT EXISTS created_by INTEGER REFERENCES users(id),
+      ADD COLUMN IF NOT EXISTS detected_at TIMESTAMP,
+      ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT NOW(),
+      ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT NOW()
+  `,
+];
+
+export async function ensureIntegrationSchemaCompatibility(): Promise<void> {
+  for (const statement of COMPATIBILITY_STATEMENTS) {
+    await pool.query(statement);
+  }
+
+  await pool.query(`
+    UPDATE jira_tickets
+    SET detected_at = COALESCE(detected_at, created_at, NOW())
+    WHERE detected_at IS NULL
+  `);
+
+  console.log("✅ Integration schema compatibility ensured");
+}

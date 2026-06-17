@@ -1,0 +1,10 @@
+node_modules
+dist
+.env
+.DS_Store
+*.log
+uploads
+test-uploads
+data/database/*.db
+data/database/*.db-*
+.vite

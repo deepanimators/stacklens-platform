@@ -1,0 +1,1 @@
+ALTER TABLE `log_files` ADD `file_path` text;

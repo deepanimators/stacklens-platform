@@ -1,0 +1,10 @@
+packages:
+  - apps/**
+  - packages/**
+ignoredBuiltDependencies:
+  - '@firebase/util'
+  - better-sqlite3
+  - esbuild
+  - unrs-resolver
+onlyBuiltDependencies:
+  - better-sqlite3
