@@ -37,6 +37,8 @@ type LocalConfig struct {
 	// Recovery is the local allow-list for recovery actions (plan §3 "No remote shell"). Without it
 	// every command is refused.
 	Recovery *RecoveryConfig `json:"recovery,omitempty"`
+	// Diagnostics set to false refuses collect_diagnostics. It's read-only, so it's on by default.
+	Diagnostics *bool `json:"diagnostics,omitempty"`
 }
 
 func identityPath(dataDir string) string    { return filepath.Join(dataDir, "identity.json") }

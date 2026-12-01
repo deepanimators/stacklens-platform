@@ -251,6 +251,27 @@ export class AIService {
     throw new Error('All AI providers failed to generate a suggestion');
   }
 
+  /**
+   * Sends a prompt that asks for one JSON object and returns the first answer, trying only the
+   * named providers (the kiosk incident brief opts in by name, plan §6 phase 4). Providers parse
+   * the JSON object out of the model's text.
+   */
+  async generateJson(prompt: string, onlyProviders: string[]): Promise<{ provider: string; data: any }> {
+    await this.initializeProviders();
+    const wanted = new Set(onlyProviders.map((p) => p.toLowerCase()));
+    const providers = this.providers.filter((p) => wanted.has(p.name.toLowerCase()) && p.isConfigured());
+    if (providers.length === 0) throw new Error(`None of these AI providers is configured: ${onlyProviders.join(', ')}`);
+    let last: unknown = null;
+    for (const provider of providers) {
+      try {
+        return { provider: provider.name, data: await provider.generateSuggestion(prompt) };
+      } catch (error) {
+        last = error;
+      }
+    }
+    throw new Error(`AI providers failed: ${String((last as Error)?.message ?? last)}`);
+  }
+
   private buildPrompt(
     errorText: string,
     errorType: string,

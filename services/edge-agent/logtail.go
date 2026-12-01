@@ -95,6 +95,8 @@ func tailAppLog(ctx context.Context, path func() string, out chan<- AppErrorLine
 			if line == "" || !errorLine.MatchString(line) {
 				continue
 			}
+			// Card and personal data never leave the kiosk in an app_error event (plan §6 phase 4).
+			line, _ = redact(line)
 			if len(line) > 1000 {
 				line = line[:1000]
 			}

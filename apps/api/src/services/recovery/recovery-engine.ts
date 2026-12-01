@@ -4,6 +4,7 @@ import { pool } from "../../database/db.js";
 import { addTimeline, enqueueNotifications, findActiveKioskIncident, openKioskIncident, resolveIncident } from "../incidents/incident-service.js";
 import { EVENT_RULES, TELEMETRY_RULES, thresholdsFrom, type Sample } from "../incidents/rules.js";
 import { signCommand, type CommandBody } from "./signing.js";
+import { redactDeep } from "../redact.js";
 
 /**
  * Guarded self-healing (plan §3, §5, §6 phase 3).
@@ -60,6 +61,7 @@ export async function escalate(client: PoolClient, incidentId: number | null, re
   if (!incidentId) return;
   const r = await client.query(
     `UPDATE incidents SET status = 'escalated', updated_at = NOW(),
+            brief_status = 'pending', brief_requested_at = NOW(), -- the brief should say why it escalated
             details = COALESCE(details, '{}') || jsonb_build_object('escalation', $2::jsonb)
       WHERE id = $1 AND resolved_at IS NULL AND status <> 'escalated' RETURNING id`,
     [incidentId, JSON.stringify({ reason, at: new Date().toISOString(), ...detail })],
@@ -99,7 +101,7 @@ async function storeHoldActive(client: PoolClient, storeId: number | null): Prom
 }
 
 interface NewExecution {
-  kind?: "playbook" | "return_to_service";
+  kind?: "playbook" | "return_to_service" | "diagnostics";
   incidentId: number | null;
   kioskId: number;
   storeId: number | null;
@@ -120,6 +122,13 @@ async function recordExecution(client: PoolClient, x: NewExecution): Promise<num
     [x.kind ?? "playbook", x.incidentId, x.kioskId, x.storeId, x.playbookId, x.status, x.skipReason ?? null,
      x.requestedBy ?? "system", x.requestedByUser ?? null, x.evidence ?? null, terminal],
   );
+  // The brief cites the recovery decision, so rebuild it (plan §6 phase 4).
+  if (x.incidentId && (x.kind ?? "playbook") === "playbook") {
+    await client.query(
+      `UPDATE incidents SET brief_status = 'pending', brief_requested_at = NOW() WHERE id = $1 AND resolved_at IS NULL`,
+      [x.incidentId],
+    );
+  }
   return r.rows[0].id;
 }
 
@@ -360,6 +369,7 @@ export async function applyStoreHold(client: PoolClient, storeId: number, storeI
     `UPDATE recovery_steps s SET status = 'cancelled'
        FROM recovery_executions x
       WHERE s.execution_id = x.id AND x.store_id = $1 AND s.status IN ('queued', 'sent', 'claimed')
+        AND x.kind <> 'diagnostics' -- read-only, and most useful during a store outage
       RETURNING s.execution_id, x.incident_id`,
     [storeId],
   );
@@ -434,7 +444,7 @@ export async function deliverCommands(kioskId: number): Promise<SignedCommand[]>
         action: row.action,
         params: row.params ?? {},
         check: row.kind === "playbook" ? row.incident_type : null,
-        requires_payment_lock: row.kind === "playbook" ? !!row.requires_payment_lock : true,
+        requires_payment_lock: row.kind === "playbook" ? !!row.requires_payment_lock : row.kind !== "diagnostics",
         validation: row.validation ?? {},
         issued_at: issued.toISOString(),
         expires_at: expires.toISOString(),
@@ -552,7 +562,7 @@ export async function beginCommand(kioskId: number, stepId: number, input: Begin
 
 interface ResultPayload {
   command_id?: number;
-  status?: string; // recovered | failed | skipped | interrupted | rejected | released
+  status?: string; // recovered | failed | skipped | interrupted | rejected | released | collected
   reason?: string;
   failed_step?: string;
   lock?: { request_id?: string; state_after?: string; acquired_at?: string; released_at?: string } | null;
@@ -560,6 +570,7 @@ interface ResultPayload {
   precheck?: Record<string, unknown> | null;
   validation?: { ok?: boolean; checks?: Record<string, unknown>; at?: string } | null;
   action_ran?: boolean;
+  diagnostics?: Record<string, unknown> | null;
 }
 
 /** Skip reasons that leave nothing for the server to do except record them. */
@@ -592,10 +603,12 @@ export async function handleCommandResult(client: PoolClient, kioskId: number, p
   );
   const st = r.rows[0];
   if (!st || st.result_received_at) return; // unknown, or a result already recorded (repeat-safe)
+  // The agent redacts diagnostics before sending; this is the server's second pass (plan §6 phase 4).
+  if (payload.diagnostics) payload = { ...payload, diagnostics: redactDeep(payload.diagnostics) };
 
   const late = st.status === "outcome_unknown";
   const status = String(payload.status ?? "failed");
-  const lockAfter = payload.lock?.state_after ?? null;
+  const lockAfter = st.kind === "diagnostics" ? null : payload.lock?.state_after ?? null;
   await client.query(
     `UPDATE recovery_steps SET status = 'done', result = $2, result_received_at = NOW(), late = $3, output = $4,
             lock_request_id = COALESCE(lock_request_id, $5),
@@ -609,6 +622,11 @@ export async function handleCommandResult(client: PoolClient, kioskId: number, p
   if (lockAfter) {
     const lockState = lockAfter === "held" ? "stacklens" : lockAfter === "unknown" || lockAfter === "requested" ? "unknown" : "none";
     await client.query(`UPDATE kiosks SET lock_state = $2, lock_checked_at = $3 WHERE id = $1`, [kioskId, lockState, observedAt]);
+  }
+
+  if (st.kind === "diagnostics") {
+    await handleDiagnosticsResult(client, kioskId, st, status, payload);
+    return;
   }
 
   const incidentId: number | null = st.incident_id;
@@ -809,7 +827,11 @@ export async function requestReturnToService(kioskId: number, userId: number | n
     if (!["stacklens", "unknown"].includes(k.lock_state)) throw new RecoveryError(409, "This kiosk isn't held out of service by a StackLens lock");
     const fresh = k.last_validation_at && Date.now() - new Date(k.last_validation_at).getTime() <= VALIDATION_FRESH_SEC * 1000;
     if (!fresh || k.last_validation?.ok !== true) throw new RecoveryError(409, "Needs a passing validation from the agent less than 60 s old");
-    const active = await client.query(`SELECT 1 FROM recovery_steps WHERE kiosk_id = $1 AND status = ANY($2::text[])`, [kioskId, ACTIVE_STEP]);
+    const active = await client.query(
+      `SELECT 1 FROM recovery_steps s JOIN recovery_executions x ON x.id = s.execution_id
+        WHERE s.kiosk_id = $1 AND s.status = ANY($2::text[]) AND x.kind <> 'diagnostics'`,
+      [kioskId, ACTIVE_STEP],
+    );
     if (active.rowCount) throw new RecoveryError(409, "An action is in flight on this kiosk");
 
     const inc = await client.query(
@@ -827,6 +849,63 @@ export async function requestReturnToService(kioskId: number, userId: number | n
   });
 }
 
+// ---------- remote diagnostics (plan §6 phase 4) ----------
+
+const DIAGNOSTICS_PER_HOUR = 20;
+
+/**
+ * Queues a read-only `collect_diagnostics` command. It goes through the same signed channel but
+ * takes no lock and no `begin`, isn't cancelled by a store hold and never escalates. A request
+ * while one is still open returns the open one.
+ */
+export async function requestDiagnostics(kioskId: number, userId: number | null, incidentId: number | null) {
+  return inTransaction(async (client) => {
+    const k = await client.query(`SELECT id, store_id, status, last_seen_at FROM kiosks WHERE id = $1 FOR UPDATE`, [kioskId]);
+    if (!k.rows[0]) throw new RecoveryError(404, "Kiosk not found");
+    const open = await client.query(
+      `SELECT x.id FROM recovery_executions x WHERE x.kiosk_id = $1 AND x.kind = 'diagnostics' AND x.status = ANY($2::text[])
+        ORDER BY x.id DESC LIMIT 1`,
+      [kioskId, OPEN_EXECUTION],
+    );
+    const online = k.rows[0].status === "online" || k.rows[0].status === "degraded";
+    if (open.rows[0]) return { executionId: open.rows[0].id as number, reused: true, kioskOnline: online };
+    const recent = await client.query(
+      `SELECT COUNT(*)::int AS n FROM recovery_executions WHERE kiosk_id = $1 AND kind = 'diagnostics' AND created_at > NOW() - INTERVAL '1 hour'`,
+      [kioskId],
+    );
+    if (recent.rows[0].n >= DIAGNOSTICS_PER_HOUR) throw new RecoveryError(429, `At most ${DIAGNOSTICS_PER_HOUR} diagnostics per kiosk per hour`);
+    let incident = incidentId;
+    if (incident) {
+      const i = await client.query(`SELECT id FROM incidents WHERE id = $1 AND (kiosk_id = $2 OR store_id = $3)`, [incident, kioskId, k.rows[0].store_id]);
+      if (!i.rows[0]) incident = null;
+    }
+    const x = await recordExecution(client, {
+      kind: "diagnostics", incidentId: incident, kioskId, storeId: k.rows[0].store_id, playbookId: null, status: "queued",
+      requestedBy: userId ? "user" : "system", requestedByUser: userId,
+    });
+    await queueStep(client, x, kioskId, "collect_diagnostics", {});
+    if (incident) await addTimeline(client, incident, "diagnostics_requested", { by: userId, kiosk_online: online });
+    return { executionId: x, reused: false, kioskOnline: online };
+  });
+}
+
+async function handleDiagnosticsResult(client: PoolClient, kioskId: number, st: any, status: string, payload: ResultPayload) {
+  if (status === "collected") {
+    await finishExecution(client, st.execution_id, "collected", null, "collected");
+    if (st.incident_id) await addTimeline(client, st.incident_id, "diagnostics_collected", { command_id: Number(payload.command_id) });
+    // Fresh evidence: rebuild the brief of every open incident on this kiosk and its store incident.
+    await client.query(
+      `UPDATE incidents SET brief_status = 'pending', brief_requested_at = NOW(), updated_at = NOW()
+        WHERE resolved_at IS NULL AND (kiosk_id = $1 OR id IN (SELECT parent_incident_id FROM incidents WHERE kiosk_id = $1 AND resolved_at IS NULL))`,
+      [kioskId],
+    );
+    return;
+  }
+  const reason = payload.reason ?? status;
+  await finishExecution(client, st.execution_id, "failed", reason, status);
+  if (st.incident_id) await addTimeline(client, st.incident_id, "diagnostics_failed", { reason, failed_step: payload.failed_step ?? null });
+}
+
 // ---------- sweeps ----------
 
 /** No result by the deadline → outcome_unknown and escalate; never a second command (rule 9, T14). */
@@ -839,6 +918,11 @@ export async function sweepDeadlines() {
     );
     for (const s of r.rows) {
       const x = await client.query(`SELECT incident_id, kind FROM recovery_executions WHERE id = $1`, [s.execution_id]);
+      if (x.rows[0]?.kind === "diagnostics") {
+        await finishExecution(client, s.execution_id, "failed", "no_result_by_deadline", "failed");
+        if (x.rows[0].incident_id) await addTimeline(client, x.rows[0].incident_id, "diagnostics_failed", { command_id: Number(s.id), reason: "no_result_by_deadline" });
+        continue;
+      }
       await finishExecution(client, s.execution_id, "outcome_unknown", "no_result_by_deadline");
       const incidentId = x.rows[0]?.incident_id ?? null;
       if (incidentId) {
@@ -855,6 +939,9 @@ export async function sweepDeadlines() {
     for (const s of stale.rows) {
       const x = await client.query(`SELECT incident_id, kind FROM recovery_executions WHERE id = $1`, [s.execution_id]);
       await finishExecution(client, s.execution_id, "skipped", "not_delivered");
+      if (x.rows[0]?.kind === "diagnostics" && x.rows[0].incident_id) {
+        await addTimeline(client, x.rows[0].incident_id, "diagnostics_failed", { reason: "not_delivered" });
+      }
       if (x.rows[0]?.kind === "playbook") await escalate(client, x.rows[0].incident_id, "kiosk_unreachable");
     }
   });

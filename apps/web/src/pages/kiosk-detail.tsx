@@ -4,11 +4,12 @@ import { CartesianGrid, Legend, Line, LineChart, ResponsiveContainer, Tooltip, X
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { ArrowLeft, Lock, Wrench } from "lucide-react";
+import { ArrowLeft, Lock, RefreshCw, Stethoscope, Wrench } from "lucide-react";
 import AdaptiveLayout from "@/components/adaptive-layout";
 import { useToast } from "@/hooks/use-toast";
 import { authenticatedRequest, authManager } from "@/lib/auth";
 import { SeverityBadge, duration, reasonText } from "@/pages/incidents";
+import { DiagnosticsPanel } from "@/components/incident-support";
 
 // Device detail for one kiosk (kiosk self-healing POC, phases 2 and 3).
 
@@ -20,6 +21,10 @@ interface KioskDetail {
     status: string | null;
     last_seen_at: string | null;
     agent_version: string | null;
+    app_version: string | null;
+    app_version_at: string | null;
+    screen_state: string | null;
+    screen_state_at: string | null;
     enrolled_at: string | null;
     clock_offset_ms: number | null;
     hardware: Record<string, any> | null;
@@ -92,6 +97,64 @@ const VALIDATION_FRESH_MS = 60_000;
  * Recovery controls (plan §3, §5 rules 1, 5 and 17): Return to service after a fresh validation,
  * the circuit breaker, and a maintenance window that pauses automatic recovery.
  */
+interface DiagnosticsRequest {
+  id: number;
+  status: string;
+  skip_reason: string | null;
+  created_at: string;
+  requested_by: string | null;
+  result_received_at: string | null;
+  diagnostics?: Record<string, any> | null;
+}
+
+/** Refresh diagnostics: read-only checks on the kiosk (plan §6 phase 4). */
+function DiagnosticsCard({ kioskId, online }: { kioskId: number; online: boolean }) {
+  const { toast } = useToast();
+  const queryClient = useQueryClient();
+  const { data } = useQuery<{ requests: DiagnosticsRequest[] }>({
+    queryKey: ["/api/recovery/kiosks", kioskId, "diagnostics"],
+    queryFn: () => authenticatedRequest("GET", `/api/recovery/kiosks/${kioskId}/diagnostics`),
+    refetchInterval: 4000,
+  });
+  const ask = useMutation({
+    mutationFn: () => authenticatedRequest("POST", `/api/recovery/kiosks/${kioskId}/diagnostics`),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["/api/recovery/kiosks", kioskId, "diagnostics"] }),
+    onError: (e: Error) => toast({ title: "Couldn't request diagnostics", description: e.message, variant: "destructive" }),
+  });
+  const latest = data?.requests?.[0];
+  const pending = latest && ["queued", "running"].includes(latest.status);
+  const lastCollected = data?.requests?.find((r) => r.diagnostics);
+  return (
+    <Card>
+      <CardHeader className="flex flex-row items-start justify-between gap-4 space-y-0">
+        <div>
+          <CardTitle className="flex items-center gap-2">
+            <Stethoscope className="h-5 w-5" /> Diagnostics
+          </CardTitle>
+          <CardDescription>Read-only checks on the kiosk. Nothing on it changes, and card and personal data are removed before anything leaves it.</CardDescription>
+        </div>
+        <Button size="sm" variant="outline" disabled={ask.isPending || !!pending} onClick={() => ask.mutate()}>
+          <RefreshCw className={`mr-1 h-3.5 w-3.5 ${pending ? "animate-spin" : ""}`} /> {pending ? "Collecting…" : "Refresh diagnostics"}
+        </Button>
+      </CardHeader>
+      <CardContent className="space-y-2">
+        {!online && <p className="text-sm text-muted-foreground">The kiosk is offline: a request waits up to 2 minutes for it to reconnect, then expires.</p>}
+        {latest && latest.status === "failed" && (
+          <p className="text-sm text-muted-foreground">The last request didn't complete: {reasonText(latest.skip_reason)}.</p>
+        )}
+        {latest && latest.status === "skipped" && (
+          <p className="text-sm text-muted-foreground">The last request didn't complete: {reasonText(latest.skip_reason)}.</p>
+        )}
+        {lastCollected?.diagnostics ? (
+          <DiagnosticsPanel d={lastCollected.diagnostics} requestedBy={lastCollected.requested_by} />
+        ) : (
+          !pending && <p className="text-sm text-muted-foreground">No diagnostics collected yet.</p>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
 function RecoveryCard({ data }: { data: KioskDetail }) {
   const k = data.kiosk;
   const { toast } = useToast();
@@ -304,8 +367,16 @@ export default function KioskDetailPage() {
               </Card>
               <Card>
                 <CardContent className="space-y-1 p-4">
-                  <p className="text-sm text-muted-foreground">Agent</p>
-                  <p className="font-mono text-sm">{k.agent_version ?? "–"}</p>
+                  <p className="text-sm text-muted-foreground">Agent · app</p>
+                  <p className="font-mono text-sm">
+                    {k.agent_version ?? "–"} · {k.app_version ? `app ${k.app_version}` : "app version not reported"}
+                  </p>
+                  {k.screen_state && (
+                    <p className="text-xs text-muted-foreground">
+                      screen {k.screen_state.replace(/_/g, " ")}
+                      {k.screen_state_at ? ` · ${duration(k.screen_state_at, data!.server_time)} ago` : ""}
+                    </p>
+                  )}
                   <p className="text-xs text-muted-foreground">
                     {k.hardware?.os ?? ""} {k.clock_offset_ms != null ? `· clock offset ${Math.round(k.clock_offset_ms / 1000)} s` : ""}
                   </p>
@@ -314,6 +385,8 @@ export default function KioskDetailPage() {
             </div>
 
             <RecoveryCard data={data!} />
+
+            <DiagnosticsCard kioskId={k.id} online={k.status === "online" || k.status === "degraded"} />
 
             <Card>
               <CardHeader>

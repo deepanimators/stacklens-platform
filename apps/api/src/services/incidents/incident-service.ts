@@ -223,6 +223,7 @@ export async function correlateStore(client: PoolClient, storeId: number, type: 
       `UPDATE incidents SET parent_incident_id = $2,
               status = CASE WHEN status = 'correlating' THEN 'open' ELSE status END,
               rca_status = CASE WHEN rca_status = 'pending' THEN 'skipped' ELSE rca_status END, -- the store incident gets the RCA
+              brief_status = 'pending', brief_requested_at = NOW(), -- the brief now names the store incident
               updated_at = NOW()
         WHERE id = $1`,
       [c.id, storeIncidentId],

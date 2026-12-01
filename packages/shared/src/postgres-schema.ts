@@ -578,6 +578,10 @@ export const kiosks = pgTable("kiosks", {
     breakerReason: text("breaker_reason"),
     lastValidation: jsonb("last_validation"),
     lastValidationAt: timestamp("last_validation_at", { withTimezone: true }),
+    // Phase 4: what the kiosk app reports about itself (shown only).
+    screenState: text("screen_state"),
+    screenStateAt: timestamp("screen_state_at", { withTimezone: true }),
+    appVersionAt: timestamp("app_version_at", { withTimezone: true }),
 });
 
 export const monitoringProfiles = pgTable("monitoring_profiles", {
@@ -696,6 +700,15 @@ export const incidents = pgTable("incidents", {
     holdReleasedAt: timestamp("hold_released_at", { withTimezone: true }),
     rca: jsonb("rca"),
     rcaStatus: text("rca_status").notNull().default("pending"),
+    // Phase 4: the AI incident brief (advisory) and the operator's confirmed outcome.
+    brief: jsonb("brief"),
+    briefStatus: text("brief_status").notNull().default("pending"),
+    briefRequestedAt: timestamp("brief_requested_at", { withTimezone: true }),
+    confirmedCause: text("confirmed_cause"),
+    actionTaken: text("action_taken"),
+    outcome: text("outcome"), // fixed | not_fixed | self_resolved | other
+    outcomeBy: integer("outcome_by").references(() => users.id),
+    outcomeAt: timestamp("outcome_at", { withTimezone: true }),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 }, (t) => ({
     activeDedupIdx: uniqueIndex("incidents_active_dedup_idx").on(t.dedupKey).where(sql`resolved_at IS NULL`),
@@ -890,6 +903,25 @@ export const serviceReturns = pgTable("service_returns", {
     validatedAt: timestamp("validated_at", { withTimezone: true }),
     releasedAt: timestamp("released_at", { withTimezone: true }).notNull().defaultNow(),
 });
+
+// Phase 4: approved runbooks, versioned so an AI brief can cite the exact version it used.
+export const runbooks = pgTable("runbooks", {
+    id: serial("id").primaryKey(),
+    incidentType: text("incident_type").notNull(),
+    version: integer("version").notNull(),
+    scenario: text("scenario"),
+    title: text("title").notNull(),
+    summary: text("summary").notNull(),
+    confirm: jsonb("confirm").notNull().default([]),
+    nextCheck: text("next_check").notNull(),
+    whoActs: text("who_acts").notNull(), // stacklens | operator | store_staff | technician
+    steps: jsonb("steps").notNull().default([]),
+    escalateWhen: jsonb("escalate_when").notNull().default([]),
+    approvedBy: text("approved_by"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => ({
+    typeVersionIdx: uniqueIndex("runbooks_incident_type_version_key").on(t.incidentType, t.version),
+}));
 
 // Type exports
 export type User = typeof users.$inferSelect;

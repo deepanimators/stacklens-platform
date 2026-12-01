@@ -24,7 +24,7 @@ router.get("/kiosks", async (_req, res) => {
     const { rows } = await pool.query(
       `SELECT k.id, k.kiosk_number, k.kiosk_name, k.status, k.status_changed_at, k.last_seen_at,
               k.agent_version, k.enrolled_at, k.clock_offset_ms, k.hardware,
-              k.payment_state, k.payment_state_at, k.lock_state,
+              k.payment_state, k.payment_state_at, k.lock_state, k.app_version, k.screen_state,
               s.store_number, s.store_name,
               t.observed_at AS telemetry_at, t.cpu, t.mem, t.disk, t.net_ok, t.app_ready,
               t.app_health_ms, t.printer_state, t.spooler_state
@@ -58,7 +58,9 @@ router.get("/kiosks/:id", async (req, res) => {
               k.enrolled_at, k.clock_offset_ms, k.hardware, k.os_version, k.boot_id,
               k.payment_state, k.payment_state_at, k.lock_state, k.lock_checked_at,
               k.maintenance_until, k.breaker_open_at, k.breaker_reason, k.last_validation, k.last_validation_at,
-              EXISTS (SELECT 1 FROM recovery_steps rs WHERE rs.kiosk_id = k.id AND rs.status IN ('queued', 'sent', 'claimed', 'in_flight')) AS command_active,
+              k.app_version, k.app_version_at, k.screen_state, k.screen_state_at,
+              EXISTS (SELECT 1 FROM recovery_steps rs JOIN recovery_executions rx ON rx.id = rs.execution_id
+                       WHERE rs.kiosk_id = k.id AND rs.status IN ('queued', 'sent', 'claimed', 'in_flight') AND rx.kind <> 'diagnostics') AS command_active,
               s.store_number, s.store_name, mp.name AS profile, mp.interval_sec, mp.thresholds
          FROM kiosks k
          LEFT JOIN stores s ON s.id = k.store_id
@@ -87,7 +89,7 @@ router.get("/kiosks/:id", async (req, res) => {
         `SELECT x.id, x.kind, x.incident_id, x.status, x.skip_reason, x.result, x.attempt, x.created_at, x.finished_at,
                 p.name AS playbook, p.action
            FROM recovery_executions x LEFT JOIN playbooks p ON p.id = x.playbook_id
-          WHERE x.kiosk_id = $1 ORDER BY x.id DESC LIMIT 20`,
+          WHERE x.kiosk_id = $1 AND x.kind <> 'diagnostics' ORDER BY x.id DESC LIMIT 20`,
         [id],
       ),
     ]);

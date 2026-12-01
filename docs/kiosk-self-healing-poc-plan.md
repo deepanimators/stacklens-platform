@@ -1,6 +1,6 @@
 # Kiosk Self-Healing POC — Implementation Plan
 
-Draft v0.11 · 1 Dec 2026 · Covers BRD section 16, "POC 1 – Kiosk Self-Healing", and the immediate actions in BRD section 20 (reuse assessment, architecture, data model, agent technology, build order). The end-to-end flow with diagrams is in [kiosk-self-healing-solution.md](kiosk-self-healing-solution.md).
+Draft v0.12 · 1 Dec 2026 · Covers BRD section 16, "POC 1 – Kiosk Self-Healing", and the immediate actions in BRD section 20 (reuse assessment, architecture, data model, agent technology, build order). The end-to-end flow with diagrams is in [kiosk-self-healing-solution.md](kiosk-self-healing-solution.md).
 
 **What changed in v0.2:** this version takes in an external review of the POC (see §11). It adds a payment-in-progress guard, a re-check on the kiosk just before any action, durable and repeat-safe event intake, handling for store-wide outages, an alert-only first stage, and a rule that predictions are measured before they're allowed to trigger anything. Proposed decisions are listed in §9 (D1–D5).
 
@@ -19,6 +19,8 @@ Draft v0.11 · 1 Dec 2026 · Covers BRD section 16, "POC 1 – Kiosk Self-Healin
 - The lock is journalled before it's requested, so it survives an agent crash or a lost response, and is reconciled on startup. A kiosk returns to service only after a fresh validation.
 - Notifications go through an outbox with a stated delivery guarantee per channel, tested across both restart points.
 - The Stage B enable gate must be proven on the **customer's actual payment terminal or backend**, not only on the simulator.
+
+**What changed in v0.12:** the remote-support part of phase 4 is built (status under §6 phase 4): read-only diagnostics, redaction on the kiosk and the server, runbooks, the incident brief, outcome capture and the dry-run evidence report. Testing found that app error lines left the kiosk unredacted since phase 1; the agent and the server now both redact them. Measurement, hardening and the POC run are still to do.
 
 **What changed in v0.11:** phase 4 now starts with remote support, taken from a comparison with KAL's remote management product (§11):
 - an incident support view with a read-only Refresh diagnostics command, plus the screen state and version the app reports;
@@ -411,6 +413,52 @@ Phase 4 gives support teams what they need to resolve an incident without a site
 - The brief names the likely cause with its sources and the next safe check.
 - For a printer fault, the brief gives store staff a specific check instead of suggesting a restart.
 - For a store-wide outage, the brief explains the shared cause and why kiosk recovery is held.
+
+**Status (1 Dec 2026): remote support and the brief are built; measurement, hardening and the POC run aren't.** What exists:
+- **Agent 0.4.0** (`services/edge-agent/diagnostics.go`):
+  - the read-only `collect_diagnostics` command, with no lock and no `begin`; `"diagnostics": false` in `agent.json` refuses it;
+  - redaction of card numbers, track data, emails, phone numbers, PINs, CVVs and secrets, applied to diagnostics and to every `app_error` line before it leaves the kiosk;
+  - forwarding of the app's `screen_state` and `version`.
+- **Server:**
+  - diagnostics as a third kind of command execution: not cancelled by store holds, not counted by the circuit breaker, never escalating;
+  - a second redaction pass on every agent event and on lines from the other inputs;
+  - versioned `runbooks` seeded for S1–S5, S4a–c, app errors and out of service;
+  - the incident brief (`services/incidents/brief.ts`), which replaces the RCA suggestion and is described below;
+  - outcome capture;
+  - the dry-run evidence report (`services/recovery/dry-run-report.ts`);
+  - the brief's likely cause and next check in Slack and PagerDuty alerts.
+- **The brief:**
+  - it's built by rules from numbered evidence;
+  - store and version grouping come from queries;
+  - it's rebuilt after diagnostics, recovery decisions, escalations and store grouping;
+  - an AI provider can rewrite it only if named in `STACKLENS_BRIEF_AI`, and claims without valid citations are dropped.
+- **UI:**
+  - on the incident: the brief with clickable citations, a "Kiosk now" support view with Refresh diagnostics and the redacted log, and the outcome form;
+  - on the kiosk page: diagnostics, app version and screen state;
+  - on the Playbooks page: the dry-run evidence report and the runbooks.
+- **Reference kiosk app:** reports `screen_state`, takes `KIOSK_APP_VERSION`, and has `screen` and `log-sensitive` debug switches.
+
+Tested end to end on a dev Mac with the real agent, the reference app, the mock payment service and the fault kit (54 of 54 checks passed):
+- **T26:** a snapshot in about 7 s, redaction, nothing changed on the kiosk;
+- **T28:** an offline kiosk;
+- **T8:** a replayed diagnostics command;
+- a store hold and the kiosk opt-out;
+- brief content for S1, S2, S4b and a store-wide connection loss;
+- history from recorded outcomes;
+- the dry-run report;
+- the AI rewrite filter, with a canned model answer;
+- access control.
+
+The phase 2 and phase 3 suites still pass: 38, 45 and 86 of 86 checks. The phase 2 RCA check now checks the brief.
+
+Not done yet:
+- **Phase 4 measurement:** S5 per-device baselines, the early-warning report, recovery analytics and the incident history export.
+- **Hardening:** agent resource caps, key rotation and ingest rate limits.
+- **The POC run** and its validation report.
+- **T27 with people:** the automated checks prove the brief's structure, citations and redaction. The comparison with operators (time to the right next step, diagnosis accuracy) needs real operators working the scenarios.
+- **The AI rewrite with a real provider:** tested only with a canned answer. The platform's Anthropic provider still names a retired model, so pick and test a provider before setting `STACKLENS_BRIEF_AI`.
+- **Knowledge-base suggestions:** the brief no longer runs the platform's knowledge-base suggestor, so kiosk incidents lose those suggestions. Adding them back as cited evidence for app errors is optional.
+- **Screen state and version on the customer's app:** depends on Q12.
 
 ### After the POC: customer pilot (proposed)
 These need field data, so they're proposed for a pilot with a customer after the POC report, not built in the POC:

@@ -1,7 +1,8 @@
 import { Router, type Request, type Response, type NextFunction } from "express";
 import { z } from "zod";
 import { pool } from "../database/db.js";
-import { RecoveryError, decideApproval, requestReturnToService } from "../services/recovery/recovery-engine.js";
+import { RecoveryError, decideApproval, requestDiagnostics, requestReturnToService } from "../services/recovery/recovery-engine.js";
+import { dryRunReport } from "../services/recovery/dry-run-report.js";
 
 /**
  * Recovery for operators (plan §6 phase 3): playbooks, approvals, Return to service, the circuit
@@ -209,6 +210,71 @@ router.put("/kiosks/:id/maintenance", requireAdmin, async (req, res) => {
   }
 });
 
+// ---------- remote support (plan §6 phase 4) ----------
+
+/** Refresh diagnostics from the kiosk page. Read-only, so any signed-in user may ask. */
+router.post("/kiosks/:id/diagnostics", async (req, res) => {
+  const id = intId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: "Invalid kiosk id" });
+    return;
+  }
+  try {
+    const r = await requestDiagnostics(id, req.user?.id ?? null, null);
+    res.status(202).json({ execution_id: r.executionId, reused: r.reused, kiosk_online: r.kioskOnline });
+  } catch (err) {
+    fail(res, err, "Diagnostics request");
+  }
+});
+
+/** The latest diagnostics for a kiosk (kiosk page). */
+router.get("/kiosks/:id/diagnostics", async (req, res) => {
+  const id = intId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: "Invalid kiosk id" });
+    return;
+  }
+  try {
+    const { rows } = await pool.query(
+      `SELECT x.id, x.status, x.skip_reason, x.created_at, x.finished_at, x.incident_id, u.username AS requested_by,
+              s.status AS step_status, s.result_received_at, s.output->'diagnostics' AS diagnostics
+         FROM recovery_executions x
+         JOIN recovery_steps s ON s.execution_id = x.id
+         LEFT JOIN users u ON u.id = x.requested_by_user
+        WHERE x.kiosk_id = $1 AND x.kind = 'diagnostics'
+        ORDER BY x.id DESC LIMIT 5`,
+      [id],
+    );
+    // Full data only for the newest collected result, so it stays visible while a new request runs.
+    const newest = rows.findIndex((r) => r.diagnostics);
+    res.json({ requests: rows.map(({ diagnostics, ...r }, i) => (i === newest ? { ...r, diagnostics } : r)) });
+  } catch (err) {
+    fail(res, err, "Diagnostics list");
+  }
+});
+
+/** The current approved runbook for each incident type. */
+router.get("/runbooks", async (_req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT DISTINCT ON (incident_type) * FROM runbooks ORDER BY incident_type, version DESC`,
+    );
+    res.json({ runbooks: rows });
+  } catch (err) {
+    fail(res, err, "Runbook list");
+  }
+});
+
+/** Dry-run evidence: what each playbook would have done compared with what happened next. */
+router.get("/reports/dry-run", async (req, res) => {
+  const days = Math.min(Math.max(Number(req.query.days ?? 7) || 7, 1), 90);
+  try {
+    res.json(await dryRunReport(days));
+  } catch (err) {
+    fail(res, err, "Dry-run report");
+  }
+});
+
 // ---------- audit trail for one incident ----------
 
 export async function recoveryForIncident(incidentId: number) {
@@ -220,7 +286,7 @@ export async function recoveryForIncident(incidentId: number) {
        LEFT JOIN users ua ON ua.id = x.approved_by
        LEFT JOIN users ur ON ur.id = x.requested_by_user
        LEFT JOIN approvals a ON a.execution_id = x.id
-      WHERE x.incident_id = $1
+      WHERE x.incident_id = $1 AND x.kind <> 'diagnostics'
       ORDER BY x.id`,
     [incidentId],
   );

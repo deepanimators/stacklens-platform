@@ -20,6 +20,7 @@ import {
   type KioskContext,
 } from "./incident-service.js";
 import { handleCommandResult, handleLockFound, runRecoveryCycle } from "../recovery/recovery-engine.js";
+import { redactText } from "../redact.js";
 
 /**
  * Rule engine (plan §6 phase 2). Processes the jobs written by the agent intake, opens and
@@ -261,7 +262,9 @@ async function handleEvent(client: PoolClient, k: KioskInfo, e: EventRow) {
  * Opens or updates the kiosk's app-error incident. The agent's log tail and the existing inputs
  * (POS API, log watcher, simulations) feed the same incident; `sources` records which ones did.
  */
-async function recordAppError(client: PoolClient, k: KioskInfo, line: string, severe: boolean, at: Date, source: string) {
+async function recordAppError(client: PoolClient, k: KioskInfo, rawLine: string, severe: boolean, at: Date, source: string) {
+  // Lines from the POS API, log watcher or uploads haven't passed the agent's redaction.
+  const line = redactText(rawLine);
   const rule = EVENT_RULES.appError;
   const opened = await openKioskIncident(client, {
     ctx: k,

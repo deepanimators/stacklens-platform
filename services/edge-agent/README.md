@@ -53,14 +53,17 @@ Values here override the server's monitoring profile.
     "apps": { "kiosk-app": { "method": "service", "service": "KioskApp" } },
     "spooler": true,
     "printers": ["Receipt Printer"]
-  }
+  },
+  "diagnostics": true
 }
 ```
 
 - **App health:** ready means a 2xx answer whose JSON doesn't say `"ready": false`. The app's
-  `transaction_state` is sent as extra information only; it's never used as the payment check.
+  `transaction_state` is sent as extra information only; it's never used as the payment check. If the
+  app also reports `screen_state` and `version`, they're sent too and shown in StackLens; nothing acts on them.
 - **App log:** new lines containing error, fatal, exception, panic or critical become `app_error`
-  events (at most 20 a second).
+  events (at most 20 a second). Card numbers, track data, email addresses, phone numbers, PINs, CVVs
+  and secrets are replaced (`[card]`, `[email]`, `[redacted]`) before the line leaves the kiosk.
 - **Watched processes:** a process name (`KioskApp.exe`), or `cmd:<text>` to match part of the
   command line, for apps that run inside java, python or node, where the name alone isn't unique
   (for example `cmd:reference-kiosk/server.mjs`). A missing process is an app crash (S1).
@@ -74,6 +77,8 @@ Values here override the server's monitoring profile.
 
 - **Recovery:** the local allow-list. Without a `recovery` section the agent refuses every command.
   See **Recovery** below.
+- **Diagnostics:** `collect_diagnostics` is read-only and allowed unless this is `false`. See
+  **Remote diagnostics** below.
 
 ## Check the payment source
 
@@ -150,3 +155,21 @@ out of service and refuses other recovery commands.
 `STACKLENS_AGENT_TEST_CRASH=<point>` stops the agent at a point in the sequence (`after_receipt`,
 `after_lock_request`, `after_lock_acquired`, `after_lock_held`, `after_go`) for the T14 and T23
 tests. Never set it on a real kiosk.
+
+## Remote diagnostics (phase 4)
+
+From an incident or the kiosk page, **Refresh diagnostics** sends a signed `collect_diagnostics`
+command over the same channel as recovery (60 s expiry, single-use nonce, compiled into the agent).
+It's read-only: it takes no maintenance lock, doesn't call `begin`, and isn't cancelled by a store hold.
+The agent runs a fixed set of checks and reports them as the command's result:
+
+- agent version, uptime, items waiting to send and any journalled lock;
+- CPU, memory, disk and whether the server is reachable;
+- the app's health answer (ready, response time, screen state, transaction state, version) and the
+  watched processes;
+- printer and spooler state and each printer's job list (up to 20 jobs);
+- the payment source's state and who holds the lock (read only);
+- the last 50 lines of the app log, redacted as above, each cut to 300 characters.
+
+The result is kept under 48 KB by dropping the oldest log lines. To refuse diagnostics on a kiosk,
+set `"diagnostics": false` in `agent.json`; the request is then reported as refused.

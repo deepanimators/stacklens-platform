@@ -1,4 +1,5 @@
 import axios from "axios";
+import { redactText } from "../redact.js";
 import { pool } from "../../database/db.js";
 import { loadChannelConfig, type ChannelConfig } from "./routing.js";
 
@@ -39,6 +40,7 @@ interface IncidentView {
   resolution: string | null;
   details: Record<string, any> | null;
   rca: Record<string, any> | null;
+  brief: Record<string, any> | null;
   store_number: string | null;
   kiosk_number: string | null;
   child_count: number;
@@ -73,11 +75,16 @@ function summaryLines(inc: IncidentView): string[] {
     `Opened: ${new Date(inc.opened_at).toISOString()}`,
   ].filter(Boolean);
   const recent = inc.details?.recent_lines as string[] | undefined;
-  if (recent?.length) lines.push(`Latest error: ${recent[0]}`);
+  if (recent?.length) lines.push(`Latest error: ${redactText(recent[0])}`);
   if (inc.scope === "store") lines.push("Automatic actions in this store are on hold.");
   if (inc.details?.escalation?.reason) lines.push(`Escalated: ${inc.details.escalation.reason}`);
   if (inc.details?.escalation_update?.note) lines.push(`Update: ${inc.details.escalation_update.note}`);
-  if (inc.rca?.rootCause) {
+  // The incident brief (plan §6 phase 4); advisory. Incidents from before phase 4 may still carry an RCA.
+  const b = inc.brief;
+  if (b?.likely_cause?.text) {
+    lines.push(`Likely cause (advisory, ${b.likely_cause.confidence} confidence${b.thin_evidence ? ", thin evidence" : ""}): ${b.likely_cause.text}`);
+    if (b.next_check?.text) lines.push(`Next check (${String(b.next_check.who ?? "operator").replace("_", " ")}): ${b.next_check.text}`);
+  } else if (inc.rca?.rootCause) {
     lines.push(`AI suggestion (advisory): ${inc.rca.rootCause}`);
     for (const step of (inc.rca.resolutionSteps ?? []).slice(0, 3)) lines.push(`  • ${step}`);
   }

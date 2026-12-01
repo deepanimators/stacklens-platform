@@ -47,12 +47,17 @@ var compiledActions = map[string]bool{
 	"restart_spooler":   true,
 	"clear_print_queue": true,
 	"release_lock":      true,
+	// Read-only: changes nothing on the kiosk (plan §6 phase 4).
+	"collect_diagnostics": true,
 }
 
 // allowed checks a command's parameters against the local allow-list.
 func allowed(cmd *Command, rc *RecoveryConfig, cfg effectiveConfig) error {
 	if cmd.Action == "release_lock" {
 		return nil // only ever reduces what's locked
+	}
+	if cmd.Action == "collect_diagnostics" {
+		return nil // read-only; execute refuses it only if agent.json sets "diagnostics": false
 	}
 	if rc == nil {
 		return errors.New("recovery_not_enabled_on_kiosk")

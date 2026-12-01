@@ -67,6 +67,13 @@ func collect(ctx context.Context, server string, cfg effectiveConfig) Telemetry 
 		if s, ok := body["transaction_state"].(string); ok {
 			t.Extra["app_transaction_state"] = s
 		}
+		// Screen state and version as the app reports them (plan §6 phase 4); shown, never acted on.
+		if s, ok := body["screen_state"].(string); ok {
+			t.Extra["app_screen_state"] = s
+		}
+		if s, ok := body["version"].(string); ok {
+			t.Extra["app_version"] = s
+		}
 	}
 
 	if len(cfg.WatchedProcesses) > 0 {

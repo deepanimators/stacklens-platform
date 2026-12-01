@@ -7,7 +7,8 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { ShieldCheck, Wrench } from "lucide-react";
+import { BookOpen, FlaskConical, ShieldCheck, Wrench } from "lucide-react";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import AdaptiveLayout from "@/components/adaptive-layout";
 import { useToast } from "@/hooks/use-toast";
 import { authenticatedRequest, authManager } from "@/lib/auth";
@@ -189,6 +190,175 @@ function PlaybookCard({ p, isAdmin }: { p: Playbook; isAdmin: boolean }) {
   );
 }
 
+interface PlaybookEvidence {
+  playbook_id: number;
+  name: string;
+  scenario: string | null;
+  dry_run: boolean;
+  decisions: number;
+  would: { act: number; ask: number; skip: number };
+  skip_reasons: Record<string, number>;
+  after: {
+    cleared_by_itself: number;
+    cleared_minutes_median: number | null;
+    cleared_within_5_min: number;
+    fixed_by_operator: number;
+    not_fixed: number;
+    part_of_store_incident: number;
+    still_open: number;
+  };
+  suggestions: string[];
+}
+
+/** Dry-run evidence (plan §6 phase 4): what each playbook would have done, and what happened next. */
+function DryRunReport() {
+  const [days, setDays] = useState("7");
+  const { data, isLoading } = useQuery<{ playbooks: PlaybookEvidence[]; generated_at: string }>({
+    queryKey: ["/api/recovery/reports/dry-run", days],
+    queryFn: () => authenticatedRequest("GET", `/api/recovery/reports/dry-run?days=${days}`),
+  });
+  return (
+    <Card>
+      <CardHeader className="flex flex-row items-start justify-between gap-4 space-y-0">
+        <div className="space-y-1">
+          <CardTitle className="flex items-center gap-2">
+            <FlaskConical className="h-5 w-5" /> Dry-run evidence
+          </CardTitle>
+          <CardDescription>
+            What each playbook would have done while in dry run, and what happened to the incident afterwards. Use it to decide which playbooks to switch on;
+            the Stage B gate still has to pass.
+          </CardDescription>
+        </div>
+        <Select value={days} onValueChange={setDays}>
+          <SelectTrigger className="w-32">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {["1", "7", "30", "90"].map((d) => (
+              <SelectItem key={d} value={d}>
+                Last {d} day{d === "1" ? "" : "s"}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        {isLoading || !data ? (
+          <p className="text-sm text-muted-foreground">Loading…</p>
+        ) : (
+          <>
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Playbook</TableHead>
+                  <TableHead className="text-right">Decisions</TableHead>
+                  <TableHead className="text-right">Would act / ask / skip</TableHead>
+                  <TableHead className="text-right">Cleared by itself</TableHead>
+                  <TableHead className="text-right">Fixed by operator</TableHead>
+                  <TableHead className="text-right">Still open</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {data.playbooks.map((p) => (
+                  <TableRow key={p.playbook_id}>
+                    <TableCell>
+                      {p.scenario ? `${p.scenario} · ` : ""}
+                      {p.name}
+                    </TableCell>
+                    <TableCell className="text-right tabular-nums">{p.decisions}</TableCell>
+                    <TableCell className="text-right tabular-nums">
+                      {p.would.act} / {p.would.ask} / {p.would.skip}
+                    </TableCell>
+                    <TableCell className="text-right tabular-nums">
+                      {p.after.cleared_by_itself}
+                      {p.after.cleared_minutes_median !== null && <span className="text-xs text-muted-foreground"> (median {p.after.cleared_minutes_median} min)</span>}
+                    </TableCell>
+                    <TableCell className="text-right tabular-nums">{p.after.fixed_by_operator}</TableCell>
+                    <TableCell className="text-right tabular-nums">{p.after.still_open}</TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+            <div className="space-y-3">
+              {data.playbooks
+                .filter((p) => p.suggestions.length > 0)
+                .map((p) => (
+                  <div key={p.playbook_id} className="text-sm">
+                    <p className="font-medium">
+                      {p.scenario ? `${p.scenario} · ` : ""}
+                      {p.name}
+                    </p>
+                    <ul className="list-disc space-y-0.5 pl-5 text-muted-foreground">
+                      {p.suggestions.map((s, i) => (
+                        <li key={i}>{s}</li>
+                      ))}
+                    </ul>
+                  </div>
+                ))}
+            </div>
+            <p className="text-xs text-muted-foreground">
+              Suggestions come from fixed rules over these numbers. Resolved incidents without a recorded outcome count as cleared by themselves.
+            </p>
+          </>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+interface Runbook {
+  incident_type: string;
+  version: number;
+  scenario: string | null;
+  title: string;
+  summary: string;
+  next_check: string;
+  who_acts: string;
+  steps: string[];
+  escalate_when: string[];
+}
+
+const WHO_LABEL: Record<string, string> = { stacklens: "StackLens", operator: "Support operator", store_staff: "Store staff", technician: "Technician" };
+
+function Runbooks() {
+  const { data } = useQuery<{ runbooks: Runbook[] }>({
+    queryKey: ["/api/recovery/runbooks"],
+    queryFn: () => authenticatedRequest("GET", "/api/recovery/runbooks"),
+  });
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2">
+          <BookOpen className="h-5 w-5" /> Runbooks
+        </CardTitle>
+        <CardDescription>The approved steps for each incident type. Incident briefs cite the version they used.</CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        {(data?.runbooks ?? []).map((r) => (
+          <details key={r.incident_type} className="rounded-md border p-3 text-sm">
+            <summary className="cursor-pointer font-medium">
+              {r.scenario ? `${r.scenario} · ` : ""}
+              {r.title} <span className="font-normal text-muted-foreground">· v{r.version} · {WHO_LABEL[r.who_acts] ?? r.who_acts}</span>
+            </summary>
+            <div className="mt-2 space-y-2">
+              <p>{r.summary}</p>
+              <p>
+                <strong>Next safe check:</strong> {r.next_check}
+              </p>
+              <ul className="list-disc space-y-0.5 pl-5">
+                {r.steps.map((s, i) => (
+                  <li key={i}>{s}</li>
+                ))}
+              </ul>
+              <p className="text-muted-foreground">Escalate when: {r.escalate_when.join("; ")}.</p>
+            </div>
+          </details>
+        ))}
+      </CardContent>
+    </Card>
+  );
+}
+
 export default function PlaybooksPage() {
   const user = authManager.getUser();
   const isAdmin = user?.role === "admin" || user?.role === "super_admin";
@@ -222,6 +392,8 @@ export default function PlaybooksPage() {
         ) : (
           (data?.playbooks ?? []).map((p) => <PlaybookCard key={p.id} p={p} isAdmin={isAdmin} />)
         )}
+        <DryRunReport />
+        <Runbooks />
       </div>
     </AdaptiveLayout>
   );

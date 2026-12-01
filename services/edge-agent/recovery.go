@@ -72,7 +72,7 @@ type Validation struct {
 
 type commandResult struct {
 	CommandID    int64          `json:"command_id"`
-	Status       string         `json:"status"` // recovered | failed | skipped | interrupted | rejected | released
+	Status       string         `json:"status"` // recovered | failed | skipped | interrupted | rejected | released | collected
 	Reason       string         `json:"reason,omitempty"`
 	FailedStep   string         `json:"failed_step,omitempty"`
 	Action       string         `json:"action,omitempty"`
@@ -82,6 +82,7 @@ type commandResult struct {
 	Lock         *lockReport    `json:"lock,omitempty"`
 	PaymentCheck map[string]any `json:"payment_check,omitempty"`
 	Validation   *Validation    `json:"validation,omitempty"`
+	Diagnostics  map[string]any `json:"diagnostics,omitempty"`
 }
 
 // recoveryState is the agent's command-handling state.
@@ -267,6 +268,10 @@ func (a *Agent) execute(ctx context.Context, sc SignedCommand) {
 
 	local := loadLocalConfig(a.dataDir)
 	cfg := a.config()
+	if cmd.Action == "collect_diagnostics" && local.Diagnostics != nil && !*local.Diagnostics {
+		a.finish(cmd.CommandID, commandResult{CommandID: cmd.CommandID, Status: "rejected", Reason: "diagnostics_disabled_on_kiosk", FailedStep: "allow_list", Action: cmd.Action}, true)
+		return
+	}
 	if err := allowed(cmd, local.Recovery, cfg); err != nil {
 		log.Printf("command %d rejected: %v", cmd.CommandID, err)
 		a.finish(cmd.CommandID, commandResult{CommandID: cmd.CommandID, Status: "rejected", Reason: err.Error(), FailedStep: "allow_list", Action: cmd.Action}, true)
@@ -274,6 +279,10 @@ func (a *Agent) execute(ctx context.Context, sc SignedCommand) {
 	}
 	if cmd.Action == "release_lock" {
 		a.returnToService(ctx, cmd)
+		return
+	}
+	if cmd.Action == "collect_diagnostics" {
+		a.diagnose(ctx, cmd)
 		return
 	}
 	a.recover(ctx, cmd, local.Recovery, cfg)

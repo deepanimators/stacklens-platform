@@ -9,7 +9,8 @@
  *   - posts events to StackLens /api/info, /api/error, /api/checkout and /api/demo-events,
  *     with the ingest key.
  * It adds what the POC needs:
- *   - GET /health with readiness and the app's own transaction_state (extra evidence only);
+ *   - GET /health with readiness, the app's own transaction_state (extra evidence only), its
+ *     screen_state and version;
  *   - payments through the mock payment service (a separate process, decision D8);
  *   - a print action, and debug switches to inject faults (crash, hang, memory leak, CPU load,
  *     a payment held open, not-ready).
@@ -27,7 +28,8 @@ import { spawn } from "node:child_process";
 import { Worker } from "node:worker_threads";
 import { SCENARIOS } from "./scenarios.mjs";
 
-const VERSION = "1.0.0";
+// KIOSK_APP_VERSION lets a test rig run kiosks on different versions (plan §6 phase 4).
+const VERSION = process.env.KIOSK_APP_VERSION || "1.0.0";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const env = process.env;
 const CFG = {
@@ -108,9 +110,18 @@ const app = {
   startedAt: Date.now(),
   transaction: null, // { id, amount_cents, started_at }
   notReady: false,
+  screen: null, // a forced screen state from the "screen" debug switch, e.g. "error_dialog"
   leak: { timer: null, chunks: [], mb: 0 },
   cpuWorkers: [],
 };
+
+// What the customer sees, as the app knows it (plan §6 phase 4). Shown in StackLens, never acted on.
+function screenState() {
+  if (app.screen) return app.screen;
+  if (app.transaction) return "payment";
+  if (app.notReady) return "out_of_service";
+  return "welcome";
+}
 
 function transactionState() {
   return app.transaction ? "in_payment" : "idle";
@@ -172,6 +183,17 @@ function printReceipt(text) {
 
 // Debug switches (fault injection, plan §7).
 const SWITCHES = {
+  /** Force what /health reports as the screen state ({"state": "error_dialog"}); {} clears it. */
+  screen(body) {
+    const state = typeof body.state === "string" && /^[a-z_]{1,32}$/.test(body.state) ? body.state : null;
+    app.screen = state;
+    return { screen_state: screenState() };
+  },
+  /** Writes a log line with a test card number and email, to check the agent's redaction (T26). */
+  "log-sensitive"() {
+    const line = log("error", "Payment", "Card declined for 4111 1111 1111 1111, receipt to test.customer@example.com, cvv=123");
+    return { line_written: true, length: line.length };
+  },
   /** S1: the process exits. */
   crash() {
     log("fatal", "System", "Debug switch: exiting the kiosk app");
@@ -261,6 +283,7 @@ async function handle(req, res) {
     return send(res, ready ? 200 : 503, {
       ready,
       transaction_state: transactionState(),
+      screen_state: screenState(),
       version: VERSION,
       uptime_s: Math.round((Date.now() - app.startedAt) / 1000),
       store: CFG.store,

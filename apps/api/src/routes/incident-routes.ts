@@ -1,6 +1,10 @@
 import { Router, type Request, type Response, type NextFunction } from "express";
+import { z } from "zod";
 import { pool } from "../database/db.js";
 import { recoveryForIncident } from "./recovery-routes.js";
+import { RecoveryError, requestDiagnostics } from "../services/recovery/recovery-engine.js";
+import { requestBrief } from "../services/incidents/brief.js";
+import { redactText } from "../services/redact.js";
 
 /**
  * Kiosk and store incidents (plan §6 phase 2). Mounted at /api/incidents; the API gate has
@@ -20,7 +24,7 @@ function requireAdmin(req: Request, res: Response, next: NextFunction) {
 const LIST_COLUMNS = `
   i.id, i.scope, i.kiosk_id, i.store_id, i.parent_incident_id, i.rule_id, i.type, i.severity, i.status,
   i.source, i.occurred_offline, i.title, i.details, i.event_count, i.opened_at, i.alerted_at,
-  i.last_fault_at, i.resolved_at, i.resolution, i.hold_active, i.rca_status,
+  i.last_fault_at, i.resolved_at, i.resolution, i.hold_active, i.rca_status, i.brief_status,
   s.store_number, k.kiosk_number,
   (SELECT COUNT(*)::int FROM incidents c WHERE c.parent_incident_id = i.id) AS child_count,
   (SELECT COALESCE(jsonb_object_agg(o.channel || ':' || o.notification_type, o.status), '{}'::jsonb)
@@ -72,11 +76,13 @@ router.get("/:id", async (req, res) => {
   }
   try {
     const inc = await pool.query(
-      `SELECT ${LIST_COLUMNS}, i.rca, i.hold_released_at, u.username AS hold_released_by
+      `SELECT ${LIST_COLUMNS}, i.rca, i.hold_released_at, u.username AS hold_released_by,
+              i.brief, i.brief_requested_at, i.confirmed_cause, i.action_taken, i.outcome, i.outcome_at, uo.username AS outcome_by
          FROM incidents i
          LEFT JOIN stores s ON s.id = i.store_id
          LEFT JOIN kiosks k ON k.id = i.kiosk_id
          LEFT JOIN users u ON u.id = i.hold_released_by
+         LEFT JOIN users uo ON uo.id = i.outcome_by
         WHERE i.id = $1`,
       [id],
     );
@@ -84,7 +90,7 @@ router.get("/:id", async (req, res) => {
       res.status(404).json({ error: "Incident not found" });
       return;
     }
-    const [children, timeline, outbox, recovery] = await Promise.all([
+    const [children, timeline, outbox, recovery, support] = await Promise.all([
       pool.query(
         `SELECT ${LIST_COLUMNS} FROM incidents i
            LEFT JOIN stores s ON s.id = i.store_id LEFT JOIN kiosks k ON k.id = i.kiosk_id
@@ -98,11 +104,180 @@ router.get("/:id", async (req, res) => {
         [id],
       ),
       recoveryForIncident(id),
+      supportSnapshot(inc.rows[0]),
     ]);
-    res.json({ incident: inc.rows[0], children: children.rows, timeline: timeline.rows, notifications: outbox.rows, recovery });
+    res.json({ incident: inc.rows[0], children: children.rows, timeline: timeline.rows, notifications: outbox.rows, recovery, support });
   } catch (err) {
     console.error("❌ [Incidents] Detail failed:", err);
     res.status(500).json({ error: "Failed to load incident" });
+  }
+});
+
+// ---------- remote support (plan §6 phase 4) ----------
+
+const LIVE_FRESH_SEC = 60;
+
+/**
+ * Everything support needs on one screen: the kiosk as last seen, its latest live sample (marked
+ * stale when old), the latest diagnostics and the playbook's state. Replayed data is labelled so it
+ * can't be mistaken for live state (plan §5 rule 15).
+ */
+async function supportSnapshot(inc: any) {
+  if (inc.scope === "store") {
+    const k = await pool.query(
+      `SELECT k.id, k.kiosk_number, k.status, k.last_seen_at, k.app_version, k.screen_state, k.lock_state
+         FROM kiosks k WHERE k.store_id = $1 AND k.device_uid IS NOT NULL ORDER BY k.kiosk_number`,
+      [inc.store_id],
+    );
+    return { scope: "store", store_kiosks: k.rows };
+  }
+  if (!inc.kiosk_id) return null;
+  const [kiosk, live, replayed, diags, errors, playbook] = await Promise.all([
+    pool.query(
+      `SELECT id, kiosk_number, status, last_seen_at, agent_version, app_version, app_version_at, screen_state, screen_state_at,
+              lock_state, lock_checked_at, payment_state, payment_state_at, last_validation, last_validation_at,
+              breaker_open_at, maintenance_until
+         FROM kiosks WHERE id = $1`,
+      [inc.kiosk_id],
+    ),
+    pool.query(
+      `SELECT observed_at, received_at, cpu, mem, disk, net_ok, app_ready, app_health_ms, printer_state, spooler_state, extra
+         FROM telemetry_samples WHERE kiosk_id = $1 AND delivery = 'live' ORDER BY observed_at DESC LIMIT 1`,
+      [inc.kiosk_id],
+    ),
+    pool.query(
+      `SELECT MAX(observed_at) AS observed_at, MAX(received_at) AS received_at, COUNT(*)::int AS n
+         FROM telemetry_samples WHERE kiosk_id = $1 AND delivery = 'replayed' AND received_at > NOW() - INTERVAL '1 hour'`,
+      [inc.kiosk_id],
+    ),
+    pool.query(
+      `SELECT x.id, x.status, x.skip_reason, x.created_at, x.finished_at, x.incident_id, u.username AS requested_by,
+              s.status AS step_status, s.result, s.sent_at, s.result_received_at, s.output->'diagnostics' AS diagnostics
+         FROM recovery_executions x
+         JOIN recovery_steps s ON s.execution_id = x.id
+         LEFT JOIN users u ON u.id = x.requested_by_user
+        WHERE x.kiosk_id = $1 AND x.kind = 'diagnostics'
+        ORDER BY x.id DESC LIMIT 5`,
+      [inc.kiosk_id],
+    ),
+    pool.query(
+      `SELECT observed_at, delivery, payload->>'line' AS line FROM device_events
+        WHERE kiosk_id = $1 AND type = 'app_error' AND observed_at > NOW() - INTERVAL '24 hours'
+        ORDER BY observed_at DESC LIMIT 10`,
+      [inc.kiosk_id],
+    ),
+    pool.query(`SELECT name, scenario, action, approval_mode, enabled, dry_run FROM playbooks WHERE incident_type = $1`, [inc.type]),
+  ]);
+  const sample = live.rows[0] ?? null;
+  const ageSec = sample ? Math.round((Date.now() - new Date(sample.observed_at).getTime()) / 1000) : null;
+  // An offline kiosk has no live state, however recent its last sample.
+  const offline = !["online", "degraded"].includes(kiosk.rows[0]?.status);
+  const latest = diags.rows.find((r) => r.diagnostics) ?? null; // newest collected, even while a new one runs
+  return {
+    scope: "kiosk",
+    kiosk: kiosk.rows[0] ?? null,
+    live_sample: sample ? { ...sample, age_sec: ageSec, stale: offline || ageSec === null || ageSec > LIVE_FRESH_SEC } : null,
+    // A backlog uploaded after a reconnect: history, not current state.
+    replayed_recently: replayed.rows[0]?.n ? replayed.rows[0] : null,
+    diagnostics: latest,
+    diagnostics_requests: diags.rows.map(({ diagnostics, ...r }) => r),
+    error_timeline: errors.rows.map((e) => ({ ...e, line: e.line ? redactText(e.line) : null })),
+    playbook: playbook.rows[0] ?? null,
+  };
+}
+
+function incidentId(req: Request, res: Response): number | null {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: "Invalid incident id" });
+    return null;
+  }
+  return id;
+}
+
+/** Refresh diagnostics: a read-only signed command to the incident's kiosk (T26, T28). */
+router.post("/:id/diagnostics", async (req, res) => {
+  const id = incidentId(req, res);
+  if (!id) return;
+  try {
+    const inc = await pool.query(`SELECT kiosk_id, scope FROM incidents WHERE id = $1`, [id]);
+    if (!inc.rows[0]) {
+      res.status(404).json({ error: "Incident not found" });
+      return;
+    }
+    if (!inc.rows[0].kiosk_id) {
+      res.status(400).json({ error: "This is a store incident: refresh diagnostics from one of its kiosks" });
+      return;
+    }
+    const r = await requestDiagnostics(inc.rows[0].kiosk_id, req.user?.id ?? null, id);
+    res.status(202).json({ execution_id: r.executionId, reused: r.reused, kiosk_online: r.kioskOnline });
+  } catch (err) {
+    if (err instanceof RecoveryError) {
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
+    console.error("❌ [Incidents] Diagnostics request failed:", err);
+    res.status(500).json({ error: "Failed to request diagnostics" });
+  }
+});
+
+/** Ask for a new brief, e.g. after something changed that StackLens can't see. */
+router.post("/:id/brief", async (req, res) => {
+  const id = incidentId(req, res);
+  if (!id) return;
+  try {
+    await requestBrief(null, id);
+    res.status(202).json({ ok: true });
+  } catch (err) {
+    console.error("❌ [Incidents] Brief request failed:", err);
+    res.status(500).json({ error: "Failed to request a brief" });
+  }
+});
+
+const outcomeBody = z.object({
+  confirmed_cause: z.string().trim().min(3).max(300),
+  action_taken: z.string().trim().max(300).optional().default(""),
+  outcome: z.enum(["fixed", "not_fixed", "self_resolved", "other"]),
+}).strict();
+
+/**
+ * The operator's confirmed cause, action and outcome. Later briefs cite resolved incidents with an
+ * outcome, and the dry-run report uses them (plan §6 phase 4).
+ */
+router.post("/:id/outcome", async (req, res) => {
+  const id = incidentId(req, res);
+  if (!id) return;
+  const parsed = outcomeBody.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: "Invalid outcome", details: parsed.error.flatten() });
+    return;
+  }
+  const o = parsed.data;
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const r = await client.query(
+      `UPDATE incidents SET confirmed_cause = $2, action_taken = NULLIF($3, ''), outcome = $4, outcome_by = $5, outcome_at = NOW(), updated_at = NOW()
+        WHERE id = $1 RETURNING id`,
+      [id, redactText(o.confirmed_cause), redactText(o.action_taken), o.outcome, req.user?.id ?? null],
+    );
+    if (r.rowCount !== 1) {
+      await client.query("ROLLBACK");
+      res.status(404).json({ error: "Incident not found" });
+      return;
+    }
+    await client.query(`INSERT INTO incident_timeline (incident_id, kind, detail) VALUES ($1, 'outcome_recorded', $2)`, [
+      id,
+      { by: req.user?.username ?? req.user?.id, outcome: o.outcome },
+    ]);
+    await client.query("COMMIT");
+    res.json({ ok: true });
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    console.error("❌ [Incidents] Outcome failed:", err);
+    res.status(500).json({ error: "Failed to record the outcome" });
+  } finally {
+    client.release();
   }
 });
 

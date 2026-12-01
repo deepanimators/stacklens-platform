@@ -12,7 +12,7 @@ import incidentRoutes from "./routes/incident-routes.js";
 import recoveryRoutes from "./routes/recovery-routes.js";
 import { startRuleEngine } from "./services/incidents/rule-engine.js";
 import { startNotificationSender } from "./services/incidents/notifier.js";
-import { startRcaWorker } from "./services/incidents/rca.js";
+import { startBriefWorker } from "./services/incidents/brief.js";
 import { ensureKioskSchema } from "./database/kiosk-schema.js";
 import { startKioskStatusJobs } from "./services/agent-intake.js";
 import enhancedMlRoutes from "./routes/enhanced-ml-training.js";
@@ -198,7 +198,7 @@ app.use((req: any, res: any, next: any) => {
     startKioskStatusJobs();
     startRuleEngine();
     startNotificationSender();
-    startRcaWorker();
+    startBriefWorker();
     app.use("/api/ml", mlRoutes);
     app.use("/api/user-training", userTrainingRoutes);
     app.use("/api/database", databaseRouter);

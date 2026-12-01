@@ -3,6 +3,7 @@ import type { PoolClient } from "pg";
 import { z } from "zod";
 import { pool } from "../database/db.js";
 import { commandPublicKey } from "./recovery/signing.js";
+import { redactDeep } from "./redact.js";
 
 /**
  * Durable, repeat-safe intake for the kiosk edge agent (plan §3, "Durable, repeat-safe intake"
@@ -313,7 +314,8 @@ export async function ingest(
            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
            ON CONFLICT (event_id) DO NOTHING RETURNING id`,
           [kioskId, item.event_id, item.boot_id, item.seq, item.observed_at, receivedIso, delivery,
-           kind === "heartbeat" ? "heartbeat" : item.type, item.severity ?? null, item.payload ?? null],
+           // The agent redacts before sending; this is the server's second pass (plan §6 phase 4).
+           kind === "heartbeat" ? "heartbeat" : item.type, item.severity ?? null, item.payload ? redactDeep(item.payload) : null],
         );
         inserted = r.rowCount === 1;
       }
@@ -348,6 +350,19 @@ export async function ingest(
                       lock_state = COALESCE($4, lock_state), lock_checked_at = CASE WHEN $4::text IS NULL THEN lock_checked_at ELSE $3 END
                 WHERE id = $1`,
               [kioskId, item.payment_state, item.observed_at, lock],
+            );
+          }
+          // What the kiosk app reports about itself (plan §6 phase 4): shown in the support view only.
+          const screen = typeof item.extra?.app_screen_state === "string" ? String(item.extra.app_screen_state).slice(0, 32) : null;
+          const appVersion = typeof item.extra?.app_version === "string" ? String(item.extra.app_version).slice(0, 64) : null;
+          if (screen || appVersion) {
+            await client.query(
+              `UPDATE kiosks SET screen_state = COALESCE($2, screen_state),
+                      screen_state_at = CASE WHEN $2::text IS NULL THEN screen_state_at ELSE $4 END,
+                      app_version = COALESCE($3, app_version),
+                      app_version_at = CASE WHEN $3::text IS NULL THEN app_version_at ELSE $4 END
+                WHERE id = $1`,
+              [kioskId, screen, appVersion, new Date(new Date(item.observed_at).getTime() + offsetMs)],
             );
           }
           // The agent's latest validation: what Return to service checks (plan §3, < 60 s old).

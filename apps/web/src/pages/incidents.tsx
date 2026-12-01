@@ -11,8 +11,9 @@ import { AlertTriangle, PauseCircle, Siren, Wrench } from "lucide-react";
 import AdaptiveLayout from "@/components/adaptive-layout";
 import { useToast } from "@/hooks/use-toast";
 import { authenticatedRequest, authManager } from "@/lib/auth";
+import { BriefSection, OutcomeSection, SupportSection, type IncidentBrief, type SupportSnapshot } from "@/components/incident-support";
 
-// Kiosk and store incidents (kiosk self-healing POC, phases 2 and 3).
+// Kiosk and store incidents (kiosk self-healing POC, phases 2–4).
 
 export interface IncidentRow {
   id: number;
@@ -94,7 +95,19 @@ export interface RecoveryExecution {
 
 interface IncidentDetail {
   recovery: RecoveryExecution[];
-  incident: IncidentRow & { rca: Record<string, any> | null; hold_released_at: string | null; hold_released_by: string | null };
+  incident: IncidentRow & {
+    rca: Record<string, any> | null;
+    hold_released_at: string | null;
+    hold_released_by: string | null;
+    brief: IncidentBrief | null;
+    brief_status: string;
+    confirmed_cause: string | null;
+    action_taken: string | null;
+    outcome: string | null;
+    outcome_at: string | null;
+    outcome_by: string | null;
+  };
+  support: SupportSnapshot | null;
   children: IncidentRow[];
   timeline: Array<{ at: string; kind: string; detail: Record<string, any> | null }>;
   notifications: Array<{
@@ -218,6 +231,11 @@ const TIMELINE_LABEL: Record<string, string> = {
   in_flight_action_continues: "Action already running continues",
   in_flight_action_result: "Running action finished",
   replay_rejected_by_agent: "Repeat delivery refused by the kiosk",
+  diagnostics_requested: "Diagnostics requested",
+  diagnostics_collected: "Diagnostics collected",
+  diagnostics_failed: "Diagnostics didn't complete",
+  brief_attached: "Incident brief updated",
+  outcome_recorded: "Outcome recorded",
 };
 
 /** Plain-language reasons for skips, holds and escalations. */
@@ -246,6 +264,7 @@ export const REASON_LABEL: Record<string, string> = {
   no_result_by_deadline: "no result arrived by the deadline",
   command_cancelled: "the command was cancelled by a store hold",
   incident_resolved: "the incident had already resolved",
+  diagnostics_disabled_on_kiosk: "diagnostics are turned off on this kiosk",
 };
 
 export function reasonText(r: string | null | undefined): string {
@@ -272,6 +291,10 @@ function describeTimeline(kind: string, d: Record<string, any> | null): string {
   if (kind === "escalation_updated") return d.note ?? "";
   if (kind === "recovery_queued" || kind === "approval_requested") return d.playbook ?? "";
   if (kind === "outcome_unknown") return d.action_may_have_run ? "the action may have run" : "the action didn't start";
+  if (kind === "diagnostics_failed") return reasonText(d.reason);
+  if (kind === "diagnostics_requested") return d.kiosk_online === false ? "kiosk offline" : "";
+  if (kind === "brief_attached") return `${d.source === "rules" ? "rules" : d.source}${d.confidence ? `, ${d.confidence} confidence` : ""}${d.dropped_claims ? `, ${d.dropped_claims} uncited claim(s) dropped` : ""}`;
+  if (kind === "outcome_recorded") return `${String(d.outcome ?? "").replace(/_/g, " ")} · by ${d.by}`;
   return "";
 }
 
@@ -444,7 +467,7 @@ function IncidentSheet({ id, onClose }: { id: number | null; onClose: () => void
 
   return (
     <Sheet open={id !== null} onOpenChange={(o) => !o && onClose()}>
-      <SheetContent className="w-full overflow-y-auto sm:max-w-xl">
+      <SheetContent className="w-full overflow-y-auto sm:max-w-2xl">
         {isLoading || !inc ? (
           <>
             <SheetTitle className="sr-only">Incident</SheetTitle>
@@ -486,7 +509,16 @@ function IncidentSheet({ id, onClose }: { id: number | null; onClose: () => void
               </div>
             )}
 
+            <BriefSection incidentId={inc.id} brief={inc.brief} status={inc.brief_status} legacyRca={inc.rca} resolved={!!inc.resolved_at} />
+
+            <SupportSection incidentId={inc.id} support={data!.support} resolved={!!inc.resolved_at} />
+
             {(data!.recovery ?? []).length > 0 && <RecoverySection executions={data!.recovery} isAdmin={isAdmin} />}
+
+            <OutcomeSection
+              incidentId={inc.id}
+              recorded={{ confirmed_cause: inc.confirmed_cause, action_taken: inc.action_taken, outcome: inc.outcome, outcome_at: inc.outcome_at, outcome_by: inc.outcome_by }}
+            />
 
             {inc.hold_released_at && (
               <p className="text-sm text-muted-foreground">
@@ -518,33 +550,6 @@ function IncidentSheet({ id, onClose }: { id: number | null; onClose: () => void
                 </dl>
               </section>
             )}
-
-            <section>
-              <h3 className="mb-2 text-sm font-semibold">AI suggestion (advisory)</h3>
-              {inc.rca?.rootCause ? (
-                <div className="space-y-2 text-sm">
-                  <p>{inc.rca.rootCause}</p>
-                  {(inc.rca.resolutionSteps ?? []).length > 0 && (
-                    <ol className="list-decimal space-y-1 pl-5">
-                      {(inc.rca.resolutionSteps as string[]).map((s, idx) => <li key={idx}>{s}</li>)}
-                    </ol>
-                  )}
-                  <p className="text-xs text-muted-foreground">
-                    Source: {inc.rca.source}, confidence {Math.round((inc.rca.confidence ?? 0) * 100)}%. It never changes what StackLens does.
-                  </p>
-                </div>
-              ) : (
-                <p className="text-sm text-muted-foreground">
-                  {inc.rca_status === "pending" || inc.rca_status === "running"
-                    ? "Working on it…"
-                    : inc.rca_status === "failed"
-                      ? "Couldn't get a suggestion."
-                      : inc.parent_incident_id
-                        ? "See the store incident."
-                        : "Not needed."}
-                </p>
-              )}
-            </section>
 
             {data!.children.length > 0 && (
               <section>
