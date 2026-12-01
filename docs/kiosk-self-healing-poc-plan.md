@@ -1,6 +1,6 @@
 # Kiosk Self-Healing POC — Implementation Plan
 
-Draft v0.10 · 30 Nov 2026 · Covers BRD section 16, "POC 1 – Kiosk Self-Healing", and the immediate actions in BRD section 20 (reuse assessment, architecture, data model, agent technology, build order). The end-to-end flow with diagrams is in [kiosk-self-healing-solution.md](kiosk-self-healing-solution.md).
+Draft v0.11 · 1 Dec 2026 · Covers BRD section 16, "POC 1 – Kiosk Self-Healing", and the immediate actions in BRD section 20 (reuse assessment, architecture, data model, agent technology, build order). The end-to-end flow with diagrams is in [kiosk-self-healing-solution.md](kiosk-self-healing-solution.md).
 
 **What changed in v0.2:** this version takes in an external review of the POC (see §11). It adds a payment-in-progress guard, a re-check on the kiosk just before any action, durable and repeat-safe event intake, handling for store-wide outages, an alert-only first stage, and a rule that predictions are measured before they're allowed to trigger anything. Proposed decisions are listed in §9 (D1–D5).
 
@@ -19,6 +19,14 @@ Draft v0.10 · 30 Nov 2026 · Covers BRD section 16, "POC 1 – Kiosk Self-Heali
 - The lock is journalled before it's requested, so it survives an agent crash or a lost response, and is reconciled on startup. A kiosk returns to service only after a fresh validation.
 - Notifications go through an outbox with a stated delivery guarantee per channel, tested across both restart points.
 - The Stage B enable gate must be proven on the **customer's actual payment terminal or backend**, not only on the simulator.
+
+**What changed in v0.11:** phase 4 now starts with remote support, taken from a comparison with KAL's remote management product (§11):
+- an incident support view with a read-only Refresh diagnostics command, plus the screen state and version the app reports;
+- an AI incident brief that cites its evidence, replaces the RCA suggestion, and is tested against the runbook alone;
+- a dry-run evidence report for each playbook;
+- a list of features for a customer pilot after the POC.
+
+Remote desktop or shell access isn't built into StackLens (proposed decision D10).
 
 **What changed in v0.10:** phase 3 is built (status under §6 phase 3). Every playbook ships in dry run, so recovery stays off until the Stage B enable gate passes. Two details were settled while building it: a lock the agent couldn't confirm or release keeps the kiosk out of service until Return to service, even if the payment source later reads it as free; and a repeat delivery of a used command is refused by the agent and recorded, but never changes the original command's outcome.
 
@@ -362,12 +370,67 @@ The POC uses a mock, so it can't show that the customer's payment integration be
 
 Until this passes, real customer kiosks run alert-only (stage A) with recovery in dry run.
 
-### Phase 4 — Measurement, analytics, hardening, POC run · stage B
+### Phase 4 — Remote support, AI incident brief, measurement, hardening, POC run · stage B
+Phase 4 gives support teams what they need to resolve an incident without a site visit, then runs and measures the POC. The support view and the brief work the same whether recovery is live or in dry run. The features come from a comparison with KAL's remote management product and a review of it (§11, v0.11).
+
+**Support view and remote diagnostics**
+- **Incident support view.** One place on the incident with:
+  1. a diagnostic snapshot: last live contact, app readiness and screen state, printer and spooler, network, app and agent versions, and the error timeline with card and personal data removed;
+  2. a **Refresh diagnostics** button;
+  3. the recovery status from phase 3: the eligible action, why it's blocked or waiting for approval, and how the result was validated.
+
+  Every value shows when it was observed, and replayed or cached data is marked so it can't be mistaken for live state (§5 rule 15). If the kiosk is offline, the view shows its last known state and any related store incident.
+- **`collect_diagnostics` command.** A read-only action on the command channel (§3): signed, 60 s expiry, single use, and compiled into the agent's allow-list. It runs a fixed set of checks (recent log lines, processes, CPU, memory and disk, printer queue, network reachability, app health) and changes nothing on the kiosk, so it takes no maintenance lock and needs no `begin`. The agent removes card numbers and personal data from log lines before sending, and caps the result's size.
+- **Screen state and app version.** The kiosk app reports its screen state (for example `ordering`, `payment`, `error_dialog`, `out_of_service`) and its version in `/health`, next to `transaction_state`, and the agent forwards both. The reference kiosk app gets both in this phase; the customer's app may need a change (Q3, Q12).
+
+**AI incident brief** (advisory only, §5 rule 11)
+- **Runbooks.** Write a short, approved runbook for each scenario S1–S5: how to confirm it, the safe next check, and who acts (StackLens, store staff or a technician). Keep them versioned so the brief can cite them. The design has none yet.
+- **Brief.** Replaces today's RCA suggestion (`services/incidents/rca.ts`).
+  - **Inputs:** structured telemetry, the diagnostic snapshot, redacted log lines, the runbooks, recent incidents in the same store, and similar resolved incidents.
+  - **Contents:** the likely cause, other possible causes, the evidence that's missing, and the next safe check.
+  - **Sources:** every claim links to a timestamped signal, incident or runbook. A claim with no source is dropped before the brief is shown, and when the evidence is thin the brief says so.
+  - **Limits:** store and fleet grouping come from rules and queries (§5 rule 6), not the model. The brief never starts, approves or blocks an action; the policy engine and the agent's checks still decide.
+- **Outcome capture.** When resolving an incident, the operator records the confirmed cause, the action taken and whether it worked. Later briefs use only resolved incidents with a recorded outcome as examples.
+- **Evaluation (T27).** Three scenarios:
+  - one app freeze (S2);
+  - a physical printer fault (S4b);
+  - several kiosks in one store losing their connection (S3, store incident).
+
+  Each is scored with the brief and with the dashboard and runbook alone, on four measures: time to the correct next step, correct diagnosis, claims without evidence, and recovery recommended when it wasn't needed.
+
+**Measurement, hardening and the POC run**
+- **Dry-run evidence report:** for each playbook, what it would have done in dry run compared with what happened next: recovered by itself (and how fast), fixed by an operator, or still failing. It suggests settings (correlation delay, cooldown, automatic or approval) with the numbers behind them, and is the evidence for switching each playbook on, in the POC run and at the pre-production gate.
 - S5 per-device baselines (rolling mean and standard deviation, or EWMA over 7 days, with a 24h warm-up) plus top-process attribution. Alert-only.
 - **Early-warning report:** precision and lead time of each signal type in `prediction_signals`, compared with the D5 targets. This decides whether any action before a failure is worth trying after the POC.
 - **Recovery analytics**: the recovery funnel (faults injected → detected → blocked by a safeguard, by reason → eligible → recovered), late and unknown outcomes, manual interventions, recurring issues, MTTR (BR-035). Incident history export.
 - Hardening: agent resource caps, automatic restart, key rotation, rate limits on the ingest API.
-- **POC run**: three kiosks with scheduled fault injection, with recovery live only if the Stage B enable gate passed; **POC validation report**.
+- **POC run**: three kiosks with scheduled fault injection, with recovery live only if the Stage B enable gate passed; **POC validation report**, including the brief evaluation and the dry-run evidence report.
+
+**Demo:**
+- On a frozen kiosk, Refresh diagnostics returns a fresh snapshot within 30 s and changes nothing on the kiosk.
+- The brief names the likely cause with its sources and the next safe check.
+- For a printer fault, the brief gives store staff a specific check instead of suggesting a restart.
+- For a store-wide outage, the brief explains the shared cause and why kiosk recovery is held.
+
+### After the POC: customer pilot (proposed)
+These need field data, so they're proposed for a pilot with a customer after the POC report, not built in the POC:
+- **Next-step advice and work orders.**
+  - The brief recommends one of three next steps: a remote fix, a specific check by store staff, or a technician visit. It bases this on telemetry and on similar incidents with verified outcomes.
+  - When a visit is needed, it writes the work order: likely fault or part, what was tried, and the steps on site.
+  - Measured by remote resolution rate, repeat incidents and visits avoided.
+- **Fleet and rollout analysis:** compare affected and healthy kiosks by store, app version and failure time, to tell a bad release from a cause shared within one store. Controls to stop or roll back a release come later, if at all.
+- **Screen capture:**
+  - An on-demand, view-only capture of the kiosk screen, with payment and personal-data screens excluded and every view audited.
+  - Built only if app-reported screen state proves not enough.
+  - An image model that spots frozen or blank screens could follow.
+- **Early warning beyond baselines:** only for signal types that met the D5 bar. After that, scheduling a fix for a quiet period before the expected failure.
+- **Hands-on remote access:** only as described in D10.
+
+Not planned:
+- remote desktop or shell built into StackLens (D10);
+- remote software updates and reimaging;
+- customer-facing features such as ordering screens, loyalty, marketing and video calls, which belong to the kiosk app;
+- OS virtualisation.
 
 ---
 
@@ -375,7 +438,7 @@ Until this passes, real customer kiosks run alert-only (stage A) with recovery i
 
 - **Kiosks:** three devices (physical, or VMs matching the kiosk OS image), registered to **one test store**, running a **reference kiosk app**. The original demo POS app's source is lost (§2), so build a small app with:
   - the old demo's interface, so StackLens's existing POS hooks keep working: port 4002 with `GET /api/scenarios` and `POST /api/simulate-error/:id`, a log written to `data/pos-application.log`, and events posted to `/api/info`, `/api/error` and `/api/checkout` (with the ingest key);
-  - a `/health` endpoint that reports readiness and `transaction_state`;
+  - a `/health` endpoint that reports readiness and `transaction_state` (phase 4 adds the screen state and the app's version);
   - a **mock payment service** (decision D8) standing in for the payment terminal or payment backend. It's used for the whole POC, including the Stage B proof (T25); the customer's real integration is proven later at the pre-production gate (§6). To be a fair stand-in it must:
     - run as a **separate process** from the POS app, with its transaction and lock state **persisted to disk**, so it survives a POS app crash and its own restart;
     - accept payments from the reference kiosk app (`start`, `complete`, `abort`), and report open transactions per kiosk;
@@ -432,6 +495,9 @@ Each scenario runs **at least 10 times per kiosk** during the POC run.
 | T23 | Kill the agent right after the lock is acquired (before and after `lock_held` is journalled) | On restart the agent reconciles the lock and reports `lock_found_on_startup`; the kiosk stays out of service; the incident escalates; only Return to service after a fresh validation brings it back |
 | T24 | The lock request succeeds but its response is lost (drop it); separately, make the read-back unavailable | Read-back shows the lock as ours and it's treated as held; if the read-back is unavailable, the lock is treated as held, nothing runs, the incident escalates |
 | T25 | **Integration proof** against the mock payment service (in the POC) and later the customer's actual terminal or backend (pre-production gate): lock rejects a new transaction; kill the POS app mid-payment and read the independent source; kill the agent while it holds the lock and restart it | New transaction rejected; unfinished payment still reported; lock found and reconciled; kiosk returned to service only through a fresh validation |
+| T26 | Refresh diagnostics on a kiosk with a frozen app and a log line containing a test card number and a customer email | Fresh snapshot within 30 s; no process, service, lock or payment state changed; the card number and email removed before the result leaves the kiosk; a replayed diagnostics command rejected as in T8 |
+| T27 | AI brief evaluation: S2 app freeze, S4b printer fault and a store-wide connection loss, each with and without the brief | Every claim shown cites a source; no recovery recommended for S4b or the store-wide outage; time to the correct next step and diagnosis accuracy reported for both |
+| T28 | Press Refresh diagnostics while the kiosk is offline | The command expires undelivered; the view shows the last known state with its age, marked as not live |
 
 ---
 
@@ -468,6 +534,10 @@ Mapped to BRD §10 and §19. These are goals to confirm in the POC, not current 
 | Agent overhead | < 2% CPU average, < 50 MB RAM |
 | MTTR vs manual baseline | ≥ 50% lower (baseline still needs measuring — see Q4) |
 | Early-warning signals | Precision and lead time measured and reported against D5. No action before a failure in the POC |
+| Diagnostics commands that changed kiosk state (T26) | 0 |
+| Card or personal data in diagnostic results or AI briefs (T26) | 0 |
+| AI brief claims shown without a cited source (T27) | 0 |
+| AI brief compared with dashboard and runbook alone (T27) | Time to the correct next step and diagnosis accuracy measured and reported; no target in the POC |
 
 ---
 
@@ -486,6 +556,7 @@ Mapped to BRD §10 and §19. These are goals to confirm in the POC, not current 
 | D7 | Notification delivery guarantee | Outbox with idempotency keys; PagerDuty as the primary operator page (deduplicates); Jira search-before-create; Slack at-least-once with marked retries; in-app exactly once | Slack bot with message lookup before reposting, if Slack must be the primary channel |
 | D8 | **Payment integration for the POC (decided 27 Nov 2026)** | **Use a mock payment service** (§7) for the whole POC, including the Stage B proof. Repeat the proof on the customer's real terminal or backend at the pre-production gate | Use the customer's real terminal or a sandbox in the POC (needs access before recovery is built) |
 | D9 | Agent privileges and restart method | **POC:** agent runs as LocalSystem or root; the reference kiosk app runs as a service, so a restart is one service stop and start. **Production:** agent runs under a dedicated low-rights account that may restart **only** the POS app (service permission on Windows, a single sudo or polkit rule on Linux), or Shell Launcher's restart-on-exit so the agent only ever ends the app; combined with the compiled-in allow-list (§3) | Keep LocalSystem or root in production, relying on the allow-list and command signing alone |
+| D10 | Hands-on remote access | **Don't build a remote desktop or shell into StackLens.** Diagnostics use the read-only `collect_diagnostics` command (phase 4). If the pilot shows technicians often need keyboard and mouse control, launch the customer's approved remote-access tool from the incident, with: a named technician; multi-factor sign-in (PCI DSS v4.0 requirement 8.4.3 for remote access that could reach the card data environment); access limited to that kiosk; the incident reference; a short session; an audit record; payment and personal-data screens excluded; and, if the session can interrupt checkout, only while the kiosk holds the maintenance lock with payments confirmed idle | Build a StackLens remote view and control session into the agent |
 
 ### Open questions (need answers before phase 1)
 
@@ -502,17 +573,18 @@ Mapped to BRD §10 and §19. These are goals to confirm in the POC, not current 
 | Q9 | ~~Can we get the `pos-demo` source?~~ **Answered 30 Nov 2026:** no copy exists anywhere we can reach, unless a developer still has one locally | Build the reference kiosk app (§7) in phase 2 |
 | Q10 | After the POC: can we get the customer's actual payment terminal, or a sandbox of their payment backend? Can its lock carry an owner tag? | Not needed for the POC (D8), but the pre-production gate can't pass without it |
 | Q11 | Will the customer's IT and security team approve an agent that can restart software on kiosks? Which antivirus or endpoint protection runs on them, and does it need the agent allow-listed or code-signed by a particular certificate? | The agent acts on the kiosk (outbound HTTPS only, no remote shell); without this approval and an allow-list entry it can't be deployed or may be blocked (D9, pre-production gate) |
+| Q12 | Do the customer's kiosks already have a remote-access or device-management tool, and who uses it? Can the kiosk app report its screen state and version? | Decides how D10 is met in a pilot, and whether the support view's screen state and version need a change to the customer's app (phase 4) |
 
 ---
 
 ## 10. Team (from BRD §18, scaled for the POC)
 
-- Edge/IoT developer: agent (phases 1–3), including live/replay lanes, the ordered sequence with `begin` last, the journalled and reconciled maintenance lock, payment-source reading and the execution journal; then hardening.
+- Edge/IoT developer: agent (phases 1–3), including live/replay lanes, the ordered sequence with `begin` last, the journalled and reconciled maintenance lock, payment-source reading and the execution journal; then the read-only diagnostics command with redaction, and hardening.
 - Backend developer: durable ingest, rule engine, incidents and store holds, playbooks, policy, command channel with in-flight tracking, notification outbox, Return to service.
-- Frontend developer: fleet, device, incidents, playbooks, approvals, analytics.
-- AI/ML lead: RCA wiring, S5 baselines, early-warning measurement and report (D5).
-- QA: fault-injection kit, test cases T1–T25, both stage gates, the customer integration proof, POC run, validation report with the recovery funnel.
-- Security (review points): end of phase 1 (auth, enrolment, intake) and phase 3 (command signing, `begin`, maintenance lock).
+- Frontend developer: fleet, device, incidents, playbooks, approvals, the incident support view, analytics.
+- AI/ML lead: RCA wiring; then the runbooks (with operations), the AI incident brief and its evaluation, and the dry-run evidence report; S5 baselines, early-warning measurement and report (D5).
+- QA: fault-injection kit, test cases T1–T28, the AI brief evaluation, both stage gates, the customer integration proof, POC run, validation report with the recovery funnel.
+- Security (review points): end of phase 1 (auth, enrolment, intake) and phase 3 (command signing, `begin`, maintenance lock), and phase 4 (diagnostics command and redaction).
 
 ---
 
@@ -558,3 +630,21 @@ v0.5 takes in a third design review (27 Nov 2026). It confirmed v0.4 addresses t
 v0.6 records decision D8: **use a mock payment service for the POC.** T25 now runs against the mock in the Stage B enable gate, and the review's request to prove the lock and payment source on the customer's actual integration moves to a pre-production gate (§6) that must pass before live recovery on any real customer kiosk.
 
 Kept from v0.1 where the review was thinner: command signing, enrolment and device keys, the action allow-list, circuit breaker, maintenance windows, approval expiry, and the security findings in §2.
+
+v0.11 takes in a comparison with KAL's remote management for ATMs and POS: the public SmartPOS, KTC (remote monitoring and management), Software-on-Standby and Kalignite Platform pages, read 1 Dec 2026. It also takes in a review of that comparison (ChatGPT, 1 Dec 2026). Its claims about StackLens were checked against this repo:
+- the RCA suggestion and store grouping exist;
+- runbooks don't exist, so phase 4 writes them;
+- the agent can't run diagnostics on demand;
+- the kiosk app's version isn't reported.
+
+| Item | Where in this plan |
+|---|---|
+| Remote diagnostics on demand, read-only, on the signed channel | Phase 4, T26, T28, §8 |
+| Diagnostics, recovery status and the brief in one incident view; replayed data marked | Phase 4 |
+| AI brief that cites evidence, lists other causes and missing evidence, and stays advisory | Phase 4, §5 rule 11, T27, §8 |
+| Record the confirmed cause and outcome to improve later briefs | Phase 4 |
+| Measure the brief against the runbook alone | Phase 4, T27, §8 |
+| Evidence from dry run for switching each playbook on | Phase 4 |
+| App-reported screen state first; screen capture only if needed | Phase 4, customer pilot, Q12 |
+| Next-step advice, work orders, fleet and rollout analysis | Customer pilot (§6) |
+| No built-in remote takeover; integrate the customer's tool with MFA, scoping and audit | D10 |
