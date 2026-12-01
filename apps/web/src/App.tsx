@@ -26,6 +26,10 @@ import Settings from "@/pages/settings";
 import Profile from "@/pages/profile";
 import Admin from "@/pages/admin";
 import StoreKioskManagement from "@/pages/store-kiosk-management";
+import FleetPage from "@/pages/fleet";
+import KioskDetailPage from "@/pages/kiosk-detail";
+import IncidentsPage from "@/pages/incidents";
+import PlaybooksPage from "@/pages/playbooks";
 import POSScenariosPage from "@/pages/pos-scenarios";
 import TrainingUpload from "@/pages/training-upload";
 import IntegrationSync from "@/pages/integration-sync";
@@ -102,6 +106,10 @@ function Router() {
       <Route path="/profile" component={Profile} />
       <Route path="/admin" component={Admin} />
       <Route path="/store-kiosk-management" component={StoreKioskManagement} />
+      <Route path="/fleet" component={FleetPage} />
+      <Route path="/fleet/:id" component={KioskDetailPage} />
+      <Route path="/incidents" component={IncidentsPage} />
+      <Route path="/playbooks" component={PlaybooksPage} />
       <Route component={NotFound} />
     </Switch>
   );

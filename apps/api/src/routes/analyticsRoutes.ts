@@ -7,6 +7,7 @@ import { errorLogs, logFiles, stores, kiosks, realtimeAiAnalysis } from '@shared
 import { eq, desc, and, gte, lte, sql, like, count } from 'drizzle-orm';
 import { storage } from '../database/database-storage';
 import { EventEmitter } from 'events';
+import { recordSourceEvent, type SourceType } from "../services/source-intake.js";
 
 const analyticsRouter = Router();
 export const liveMetricsEmitter = new EventEmitter();
@@ -398,8 +399,13 @@ function updateAlerts(latestMetric: Metric) {
     }
 }
 
-// Function to record an event (exported for internal use)
-export function recordAnalyticsEvent(eventData: Partial<POSEvent>) {
+// Function to record an event (exported for internal use).
+// Error events are saved to Postgres before this resolves; if the save fails it
+// rejects, so callers must not confirm the event to the sender.
+export async function recordAnalyticsEvent(
+    eventData: Partial<POSEvent>,
+    origin: { sourceType?: SourceType } = {},
+) {
     const event: POSEvent = {
         type: eventData.type || 'log',
         message: eventData.message || '',
@@ -418,8 +424,7 @@ export function recordAnalyticsEvent(eventData: Partial<POSEvent>) {
         eventMetadata.storeNumber ||
         eventMetadata.storeId ||
         eventMetadata.store ||
-        event.source ||
-        'unknown';
+        'unknown'; // never fall back to `source`: it is an app name or file path, not a store
     const derivedKioskNumber =
         event.kioskNumber ||
         (event as any).kioskId ||
@@ -429,10 +434,34 @@ export function recordAnalyticsEvent(eventData: Partial<POSEvent>) {
         eventMetadata.deviceId ||
         'unknown';
 
+    // Durable intake first (plan §3): the event and its processing job are saved in one transaction,
+    // mapped to an enrolled kiosk or listed as unmapped. A known event_id is a retry: acknowledge it
+    // without recording it again.
+    let intake;
+    try {
+        intake = await recordSourceEvent({
+            sourceType: origin.sourceType ?? 'pos_api',
+            eventId: (eventData as any).event_id ?? (eventData as any).eventId,
+            externalStore: derivedStoreNumber,
+            externalKiosk: derivedKioskNumber,
+            type: event.type,
+            severity: event.severity ?? null,
+            message: event.message ?? null,
+            observedAt: event.timestamp,
+            payload: event,
+        });
+    } catch (err) {
+        console.error('❌ [Analytics] Failed to save source event:', err);
+        throw new Error('Failed to save event');
+    }
+    if (intake.duplicate) {
+        return { success: true, duplicate: true, event_id: intake.eventId, metrics: { total_events: posEvents.length, total_metrics: metrics.length } };
+    }
+
     // 🎯 Persist error events to PostgreSQL for Trends dashboard
     if (event.type === 'error') {
         const persistError = async () => {
-            try {
+            {
                 // 1. Get or create virtual log file for real-time stream
                 const fileId = await getRealtimeLogFileId();
 
@@ -510,11 +539,15 @@ Provide JSON:
 
                 // Run in background without awaiting to keep POS sync fast
                 triggerBackgroundAI();
-            } catch (err) {
-                console.error('❌ [Analytics] Failed to persist real-time error:', err);
             }
         };
-        persistError();
+        try {
+            // Save before confirming: a failed save must reach the sender as an error.
+            await persistError();
+        } catch (err) {
+            console.error('❌ [Analytics] Failed to persist real-time error:', err);
+            throw new Error('Failed to save event');
+        }
     }
 
     // --- Restore In-Memory Logic ---
@@ -565,6 +598,8 @@ Provide JSON:
 
     return {
         success: true,
+        event_id: intake.eventId,
+        mapping: intake.mapping,
         metrics: { total_events: posEvents.length, total_metrics: metrics.length }
     };
 }
@@ -573,9 +608,9 @@ Provide JSON:
  * POST /api/analytics/events
  * Receive POS events and convert them to metrics
  */
-analyticsRouter.post('/events', (req, res) => {
+analyticsRouter.post('/events', async (req, res) => {
     try {
-        const result = recordAnalyticsEvent(req.body);
+        const result = await recordAnalyticsEvent(req.body);
         res.status(201).json({
             success: true,
             message: 'Event recorded',

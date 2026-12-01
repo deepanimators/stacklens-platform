@@ -56,7 +56,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { authenticatedRequest } from "@/lib/auth";
-import { buildApiUrl } from "@/lib/config";
+import { openAuthenticatedEventStream } from "@/lib/auth-event-stream";
 
 // Register ChartJS globally
 ChartJS.register(
@@ -89,16 +89,8 @@ export default function KPIDashboard() {
   // Setup SSE Connection for absolute zero-latency updates
   useEffect(() => {
     // Only connect if we want live updates (always on in dashboard)
-    const sseUrl = buildApiUrl('/api/analytics/live-metrics');
-    const eventSource = new EventSource(sseUrl);
-
-    eventSource.onopen = () => {
-      console.log('📡 Connected to Live KPI metrics stream');
-    };
-
-    eventSource.onmessage = (event) => {
+    const handleMessage = (data: any) => {
       try {
-        const data = JSON.parse(event.data);
         if (data.type === 'metrics_update') {
           console.log('⚡ Received live metrics update:', data.data);
           setLiveMetrics(data.data.currentMetric);
@@ -119,16 +111,19 @@ export default function KPIDashboard() {
           }
         }
       } catch (e) {
-        console.error('Error parsing SSE message:', e);
+        console.error('Error handling SSE message:', e);
       }
     };
 
-    eventSource.onerror = (err) => {
-      console.error('SSE Connection Error:', err);
-    };
+    const closeStream = openAuthenticatedEventStream('/api/analytics/live-metrics', {
+      onOpen: () => console.log('📡 Connected to Live KPI metrics stream'),
+      onMessage: handleMessage,
+      onError: (err) => console.error('SSE Connection Error:', err),
+      reconnectMs: 5000,
+    });
 
     return () => {
-      eventSource.close();
+      closeStream();
       if (liveInvalidateTimerRef.current !== null) {
         window.clearTimeout(liveInvalidateTimerRef.current);
       }

@@ -38,6 +38,7 @@ import {
   Eye,
 } from "lucide-react";
 import { authenticatedRequest } from "@/lib/auth";
+import { openAuthenticatedEventStream } from "@/lib/auth-event-stream";
 import { useToast } from "@/hooks/use-toast";
 
 interface JiraStatus {
@@ -189,42 +190,30 @@ export function JiraIntegrationAdmin() {
   useEffect(() => {
     if (!sseOpen) return;
 
-    const eventSource = new EventSource("/api/monitoring/live");
-
-    eventSource.addEventListener("error-detected", (event) => {
-      const data = JSON.parse(event.data);
-      setLiveEvents((prev) => [
-        `[ERROR] ${data.severity}: ${data.errorType}`,
-        ...prev.slice(0, 49),
-      ]);
+    // The server sends every message as { type, data }.
+    const close = openAuthenticatedEventStream("/api/monitoring/live", {
+      onMessage: (message) => {
+        const data = message?.data ?? {};
+        let line: string | null = null;
+        if (message?.type === "error-detected") {
+          line = `[ERROR] ${data.severity}: ${data.errorType}`;
+        } else if (message?.type === "ticket-created") {
+          line = `[TICKET] Created: ${data.jiraKey} for ${data.severity}`;
+        } else if (message?.type === "ticket-updated") {
+          line = `[UPDATE] ${data.jiraKey}: ${data.reason}`;
+        }
+        if (line) setLiveEvents((prev) => [line!, ...prev.slice(0, 49)]);
+      },
+      onError: () => {
+        setSseOpen(false);
+        toast({
+          title: "Connection Closed",
+          description: "Real-time monitoring connection closed",
+        });
+      },
     });
 
-    eventSource.addEventListener("ticket-created", (event) => {
-      const data = JSON.parse(event.data);
-      setLiveEvents((prev) => [
-        `[TICKET] Created: ${data.jiraKey} for ${data.severity}`,
-        ...prev.slice(0, 49),
-      ]);
-    });
-
-    eventSource.addEventListener("ticket-updated", (event) => {
-      const data = JSON.parse(event.data);
-      setLiveEvents((prev) => [
-        `[UPDATE] ${data.jiraKey}: ${data.reason}`,
-        ...prev.slice(0, 49),
-      ]);
-    });
-
-    eventSource.onerror = () => {
-      eventSource.close();
-      setSseOpen(false);
-      toast({
-        title: "Connection Closed",
-        description: "Real-time monitoring connection closed",
-      });
-    };
-
-    return () => eventSource.close();
+    return close;
   }, [sseOpen, toast]);
 
   return (

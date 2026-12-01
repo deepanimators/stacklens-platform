@@ -1,0 +1,560 @@
+# Kiosk Self-Healing POC — Implementation Plan
+
+Draft v0.10 · 30 Nov 2026 · Covers BRD section 16, "POC 1 – Kiosk Self-Healing", and the immediate actions in BRD section 20 (reuse assessment, architecture, data model, agent technology, build order). The end-to-end flow with diagrams is in [kiosk-self-healing-solution.md](kiosk-self-healing-solution.md).
+
+**What changed in v0.2:** this version takes in an external review of the POC (see §11). It adds a payment-in-progress guard, a re-check on the kiosk just before any action, durable and repeat-safe event intake, handling for store-wide outages, an alert-only first stage, and a rule that predictions are measured before they're allowed to trigger anything. Proposed decisions are listed in §9 (D1–D5).
+
+**What changed in v0.3:** the agent forwards the kiosk app's own errors; existing POS and log inputs go through the same durable intake with identity mapping; the server re-checks the kiosk after an approval; and a command that gets no result in time escalates.
+
+**What changed in v0.4** (second design review, §11):
+- The payment guard no longer trusts the kiosk app. It needs an independent payment source and a maintenance lock that stops new payments during recovery, including for approved restarts.
+- Replayed events are kept in history but never count as live health.
+- A correlation delay and a server "begin" check close the race with the store-wide hold.
+- Results survive a network drop and update the incident when they arrive late.
+- Printer recovery is split so only a confirmed spooler failure is automatic, validated with a test receipt.
+- Recovery is built and tested first but stays **disabled** until a separate Stage B enable gate passes.
+
+**What changed in v0.5** (third design review, §11):
+- `begin` is now the **last** step before execution, after the lock and payment check, and an action becomes **in-flight** only when `begin` returns go.
+- The lock is journalled before it's requested, so it survives an agent crash or a lost response, and is reconciled on startup. A kiosk returns to service only after a fresh validation.
+- Notifications go through an outbox with a stated delivery guarantee per channel, tested across both restart points.
+- The Stage B enable gate must be proven on the **customer's actual payment terminal or backend**, not only on the simulator.
+
+**What changed in v0.10:** phase 3 is built (status under §6 phase 3). Every playbook ships in dry run, so recovery stays off until the Stage B enable gate passes. Two details were settled while building it: a lock the agent couldn't confirm or release keeps the kiosk out of service until Return to service, even if the payment source later reads it as free; and a repeat delivery of a used command is refused by the agent and recorded, but never changes the original command's outcome.
+
+**What changed in v0.9:** the plan now says how the agent restarts the kiosk app and what rights that needs (§3 "Agent privileges and restart method"). The POC runs the agent as LocalSystem or root and the reference kiosk app as a service; production uses a low-rights account allowed to restart only the POS app (proposed decision D9). Q3 now also asks how the kiosk app is started, and Q11 asks for customer IT and security approval of the agent.
+
+**What changed in v0.8:** `deepanimators/stacklens-platform` is confirmed as the only, canonical repository; there's no separate `StackLens-AI` source repo, so the POC is built here and the `AGENTS.md` mirror rule is removed (Q1 answered). The original demo POS app's source is lost, so a reference kiosk app that keeps its interface is built in phase 2 (Q9 answered, §2, §7).
+
+**What changed in v0.7:** sprints, weeks and time estimates are removed. §6 is now a build order of four phases with the same work and the same gates; how long each phase takes is not part of this plan.
+
+**What changed in v0.6** (decision D8): the POC uses a **mock payment service** instead of the customer's payment terminal or backend. The Stage B enable gate, including the integration proof T25, runs against the mock. The same proof on the customer's real integration moves to a new **pre-production gate** after the POC; no real customer kiosk gets live recovery until it passes. The POC therefore proves the recovery design and its safeguards, not the customer's payment integration.
+
+---
+
+## 1. POC goal
+
+On **three test kiosks in one test store**, demonstrate end-to-end:
+
+> register → monitor → detect → diagnose → decide (policy) → re-check on device → recover → validate → alert/escalate → audit
+
+### Rollout in two stages (proposed decision D1)
+
+| Stage | What runs |
+|---|---|
+| **A: Alert-only** | Agents, intake, heartbeats, detection, incidents, alerts and RCA. **No recovery actions.** Early-warning signals are only recorded, so their accuracy can be measured. |
+| **B: Guarded actions** | Recovery is built first and tested under QA supervision only; it stays **disabled** on the kiosks otherwise, and the policy records what it *would* do (dry run). Recovery is enabled for the POC run only after the **Stage B enable gate** (§6) proves the payment safeguard **against the mock payment service** (§7, decision D8), plus stale-event handling, late results, lock recovery and the store-hold race. Then S1 and S4a recover automatically behind all guards; everything else stays alert-only or needs an operator's approval. |
+
+### Scenarios (BRD §16)
+
+| # | Scenario | Detection | Recovery | Validation | Mode in the POC |
+|---|---|---|---|---|---|
+| S1 | Application crash | Kiosk app process missing on consecutive live checks | Restart the registered kiosk app or service | Process running and the app reports ready | **Auto** in stage B. Correlation delay, maintenance lock, payment verified from an independent source, one attempt |
+| S2 | Application freeze | App health check times out, or window "not responding", for N seconds | Kill and restart the app | App reports ready | **Approval.** Approval doesn't replace the safeguards: the lock and independent payment check still apply |
+| S3 | Network disconnection | Server sees missed heartbeats; agent can't reach gateway / DNS / StackLens | Optional: local DHCP renew, then adapter restart (see D2) | Gateway, DNS and StackLens reachable; buffered events uploaded | **Alert-only** (offline detection and escalation). Local network recovery only if D2 chooses it |
+| S4a | Print spooler failure | Spooler service stopped or hung, confirmed on consecutive live checks | Restart the spooler; **don't** clear the queue | A controlled test receipt prints and its job completes | **Auto** in stage B, behind the same guards as S1 |
+| S4b | Physical printer fault | Paper out, cover open, jam, printer offline or disconnected | None; store staff must act | n/a | **Alert-only** to store staff |
+| S4c | Stuck print jobs (spooler running) | Jobs failing or not progressing | Clear the stuck jobs; may discard pending receipts | Test receipt prints | **Approval.** The operator sees the job list first; clearing is never automatic |
+| S5 | CPU / memory anomaly | Sustained high CPU or memory against the device's own baseline; identify top process | None in the POC | n/a | **Alert-only.** Early-warning signals recorded and measured (D5); no action before a failure |
+
+Plus the cross-cutting items: device registration, continuous health monitoring, post-recovery validation, proactive alerts, a central dashboard and incident history.
+
+---
+
+## 2. What already exists (reuse assessment)
+
+Assessed from this repo (`stacklens-platform`, commit `abaf84b`).
+
+### Reusable as-is or with small changes
+
+| Area | What's there | Where | How the POC uses it |
+|---|---|---|---|
+| Locations and kiosk registry | `stores` and `kiosks` tables; CRUD and bulk-upload APIs; admin page | `packages/shared/src/postgres-schema.ts:518-548`, `apps/api/src/routes/main-routes.ts:4481-4970`, `apps/web/src/pages/store-kiosk-management.tsx` | Base for device registration (BR-001). Extend `kiosks` instead of creating a parallel device table |
+| Kiosk health score | Score from recent errors and `lastHeartbeat` | `apps/api/src/database/database-storage.ts:2652` (`getKioskHealthScores`), `GET /api/analytics/kiosk-health` | Starting point for device status and risk score. Its thresholds are relaxed "for demo" and need replacing |
+| Severity and decision thresholds | Severity normalisation; confidence-threshold decisions; `automation_logs` table | `apps/api/src/services/error-automation.ts` | Pattern for the policy engine's decision record. Today it only decides "create a Jira ticket" |
+| AI root-cause analysis | RAG suggestor (Postgres full-text), multi-agent orchestrator (RAG + causal graph + Jira + Confluence) | `services/pg-rag-suggestor.ts`, `services/agents/agent-orchestrator-service.ts`, `services/analysis/causal-graph-service.ts` | Attach a root cause and recommendation to each incident (BR-014). **Advisory only**: AI output never decides or triggers an action |
+| Alerting channels | Slack webhooks, PagerDuty (with dedup keys), Jira tickets, in-app `notifications` | `services/slack-integration.ts`, `services/pagerduty-integration.ts`, `services/jira-integration.ts` | Proactive alerts and escalation (BR-022, BR-024). Not yet tested end to end, because none is configured locally. Email, Teams, SMS and ServiceNow don't exist yet; they're not needed for the POC |
+| Live updates | Server-Sent Events streams | `GET /api/monitoring/live`, `GET /api/analytics/live-metrics` | Push device status and incident changes to the dashboard |
+| Auth and roles | Session auth, `requireAuth` / `requireAdmin`, `roles` / `user_roles` tables | `apps/api/src/middleware/auth.ts` | Dashboard and approval permissions |
+| Audit table | `audit_logs` (user, action, resource, old/new values) | schema line 232 | User-side audit (approvals, playbook edits). Recovery runs get their own table (see §4) |
+| Dashboards | KPI dashboard, realtime page, predictive insights page | `apps/web/src/pages/kpi-dashboard.tsx`, `realtime.tsx`, `predictive-insights.tsx` | Reuse layout and chart components for the fleet and incident views |
+
+### Present, but not usable for the POC as they stand
+
+| Item | Problem |
+|---|---|
+| `kiosks.lastHeartbeat` | Read by the health score but **never written anywhere**. Nothing sends heartbeats |
+| `/api/analytics/events`, `metrics`, `alerts` | Kept in **in-memory arrays** (`analyticsRoutes.ts:54-56`), so live alert state is lost on restart. Not usable as telemetry or alert storage |
+| Live event intake | `POST /api/analytics/events` replies **before** the error is saved: `persistError()` isn't awaited (`analyticsRoutes.ts:517`). A failed write is lost silently, and a resend creates a duplicate because events have no ID |
+| POS integration connections | In-memory `Map` (`posIntegration.ts:22`) |
+| Python anomaly service | `anomaly_service.py` runs IsolationForest on **log-text embeddings**, not numeric telemetry, and isn't mounted in `services/python/src/app.py` |
+| `services/agents/tool-connectors.ts` | Mocked Jira/Confluence/Slack simulators; not referenced anywhere |
+| Log watcher | Watches local files on the **server** (`./data`) with hard-coded POS patterns, and keeps its read position **in memory**, so a restart re-reads or skips lines. Useful as a parsing reference, but kiosks need an on-device agent (Phase 2 fixed the worst of it: each file starts at its end instead of re-reporting its history, new files are read, no line is skipped, and each line gets a stable event id and its own timestamp, so a line read twice is saved once and an old line is history only. Lines written while the server is down are still missed; the on-device agent's log tail is the durable path.) |
+| POS demo app | `demo-pos-app/` (a small Express app) and `pos-demo/` (backend, frontend, tests) were listed in the copied `pnpm-lock.yaml` but their source was never brought over; `pnpm install` had created those folders with only `node_modules` in them. The stale lockfile entries and the folders were removed on 30 Nov 2026. The source isn't in this repo, its history, any other `deepanimators` repo or the development machine (checked 30 Nov 2026). StackLens still has the hooks it used: the demo listened on port 4002 (`GET /api/scenarios`, `POST /api/simulate-error/:id`, proxied by StackLens), wrote `data/pos-application.log` for the log watcher, and posted to `/api/demo-events`, `/api/info`, `/api/error` and `/api/checkout` |
+
+### Not built at all (the POC's critical path)
+
+1. **Edge agent** on the kiosk: metrics, process, printer and network checks; local buffering; re-check and execution of commands.
+2. **Device enrolment and device authentication** (per-device credentials).
+3. **Durable event intake**: events with fixed IDs, saved before they're confirmed, resends ignored.
+4. **Monitoring and rule engine**: thresholds, durations, consecutive failures, online/offline detection.
+5. **Incident model**: open, de-duplicate, close; kiosk incidents grouped under a store incident.
+6. **Kiosk payment-state signal** and the **payment guard** that uses it.
+7. **Self-healing engine**: playbooks, policy engine, signed command channel, re-check on the device, execution, validation, circuit breaker, approvals, recovery audit.
+8. **Early-warning measurement**: record predictive signals and score them against real incidents.
+9. **UI**: fleet overview, device detail, incidents, playbooks, approvals, recovery analytics.
+
+### Problems found during the audit (fix in phase 1)
+
+- **Endpoints that answer without logging in** (checked against the running server): `/api/automation/status`, `/api/automation/toggle`, `/api/watcher/start|stop|status`, `/api/demo-events`, `/api/monitoring/live`, all of `/api/analytics/*` and `/api/pos-integration/*`. `POST /api/watcher/start` accepts a **file path from the request body** and streams parsed lines over the unauthenticated SSE feed, which could expose server files. This must be closed before any agent connects (BRD §12).
+- **`POST /api/debug/create-user` needs no login and creates an `admin` user by default** (`main-routes.ts:613`). Remove it, or limit it to development builds.
+- **Live intake confirms events before saving them** (`analyticsRoutes.ts:517`). Await the write and return an error if it fails. The new agent intake follows the durable design in §3.
+- **Events are tagged with the wrong store.** When an event has no `storeNumber`, the event's `source` is saved as the store number, so the store shows up as "Kiosk 1234-01" or the full server file path. The log watcher never reads `store=`/`kiosk=` from log lines, so its errors get kiosk `unknown`. Found in the 25 Nov test run. For agent traffic, store and kiosk come from the enrolled device identity, never from the event body.
+- **Timestamps assume Postgres runs in UTC.** Columns are `timestamp` without a time zone. On a database in a non-UTC zone, new rows are stamped in the future and the dashboard totals drop to 0. Set the database timezone to UTC, or move to `timestamptz`.
+- **README `pnpm db:push` doesn't load `.env`**, so it targets the SQLite schema. Run it with `.env` loaded, or add `dotenv` to `drizzle.config.ts`.
+- **Repository:** `deepanimators/stacklens-platform` is the only and canonical StackLens repository. Its `AGENTS.md` carried a mirror rule from a `StackLens-AI` source repo that no longer exists; the rule is removed and POC code is built here (Q1). The repository is **public**, so nothing secret, customer-specific or payment-related may be committed.
+
+---
+
+## 3. Architecture
+
+```
+ Kiosk (x3, one store)                        StackLens server (existing Express API + Postgres)
+┌──────────────────────────────┐   HTTPS     ┌──────────────────────────────────────────────────────┐
+│ StackLens Edge Agent          │──────────▶ │ Ingest API  /api/agent/*  (device-key auth)           │
+│  • collectors: CPU/mem/disk,  │ telemetry, │   ├─ saves event + job in one transaction, then acks  │
+│    processes, app readiness,  │ events,    │   ├─ duplicate event_id → ack, no new row             │
+│    payment state, printer,    │ heartbeat  │   └─ device status (online / degraded / offline)      │
+│    network                    │            │ Monitoring and rule engine (every 15s)                │
+│  • local buffer (SQLite),     │ ◀── ack ── │   ├─ threshold, duration, consecutive-failure rules   │
+│    deletes only after ack     │            │   ├─ kiosk incidents (dedup) + store incidents        │
+│  • re-check before executing  │            │   └─ early-warning signals (recorded, not acted on)   │
+│  • executor: allow-listed     │ ◀───────── │ RCA: existing RAG suggestor + orchestrator (advisory) │
+│    actions only, verifies     │ signed     │ Policy engine → playbook run → command queue          │
+│    Ed25519 signature          │ commands   │   ├─ payment guard, store hold, approvals,            │
+│                               │ (long-poll)│   │   one attempt, circuit breaker                    │
+└──────────────────────────────┘            │   └─ recovery_executions + steps (audit)              │
+                                             │ Alerts: Slack / PagerDuty / Jira / in-app (existing)  │
+                                             │ SSE → React dashboard (existing apps/web)             │
+                                             └──────────────────────────────────────────────────────┘
+```
+
+Key decisions:
+
+- **Agent language: Go.** It builds a single static binary for Windows and Linux, uses little memory (target under 50 MB RAM and under 2% CPU), and runs as a native Windows service. `gopsutil` covers metrics. The agent is small and stable, so the team's TypeScript/Python skills matter less here than the footprint (BRD risk: "agent resource consumption").
+- **Agent pulls, server never pushes.** The agent long-polls `GET /api/agent/commands`, so kiosks need no inbound ports, which suits hospital and retail networks.
+- **Durable, repeat-safe intake.** Every event, heartbeat and telemetry batch carries an `event_id` (UUIDv7) generated on the kiosk. The server saves the event **and** its processing job in one transaction, then confirms. A resend with a known `event_id` is confirmed without creating a new row. The agent deletes an item from its local buffer only after the confirmation arrives. Nothing is processed from memory, so a server restart loses nothing.
+- **Fresh, ordered signals for live health (stale-event handling).** Every item also carries the agent's `boot_id`, a per-boot sequence number `seq` (persisted on the kiosk), and `observed_at`; the server adds `received_at` and tracks the kiosk's clock offset from each live heartbeat. After a reconnect the agent sends the **current** heartbeat and checks first on a live lane, then drains its backlog oldest-first on a separate replay lane. The server treats an item as **live** only if it came on the live lane, its offset-corrected `observed_at` is within 30 s of `received_at`, and its `seq` is higher than the last live one for that boot. Everything else is **replayed**: it's saved and shown in incident history and analytics (an incident that started and cleared while offline is recorded as `occurred_offline`), but it never changes online status, counts toward consecutive failures, opens an actionable incident, closes an incident, or makes a kiosk eligible for recovery. After a reconnect, a kiosk is online only after a live heartbeat, and needs 3 fresh consecutive checks before any recovery.
+- **Identity comes from enrolment.** Store and kiosk are taken from the device key used to authenticate, not from fields in the event. This removes the wrong-store problem for agent traffic.
+- **Kiosk app errors come from the kiosk.** The agent tails the kiosk app's own log (path and patterns set in the monitoring profile) and sends matching lines as `app_error` events through the same buffer. This feeds StackLens's existing log analysis and AI suggestions with errors tied to a real device.
+- **Existing inputs use the same pipeline.** The current POS event API (`/api/analytics/events`, `/api/info`, `/api/error`), the server log watcher and file uploads are normalised and saved through the same event-plus-job transaction. Their store and kiosk names are looked up in `source_identity_map` to find the enrolled kiosk. If there's no match, the event is saved with kiosk `unmapped` and listed for an admin to map, instead of guessing from `source`. These inputs can raise alerts but never trigger a recovery action, because they aren't authenticated by a device key.
+- **No remote shell.** The agent runs only a fixed, compiled-in set of action types (`restart_process`, `kill_process`, `restart_service`, `clear_print_queue`, `renew_dhcp`, `restart_adapter`, `cleanup_temp`), each with parameters checked against a local allow-list (for example, which process names may be restarted). This satisfies BRD §4.2 ("no unrestricted remote execution").
+- **Agent privileges and restart method (proposed decision D9).** Today the agent only watches and reports; restarting arrives with the command channel in phase 3. `stacklens-agent install` registers it as a Windows service (LocalSystem), a systemd service (root) or a launchd daemon (root), which is enough to stop and start services and end any process. How a restart is carried out depends on how the kiosk app is started (Q3):
+
+  | Kiosk app runs as… | How the agent restarts it | Rights needed with a low-rights agent account |
+  |---|---|---|
+  | A Windows service | Stop and start that service (`restart_service`) | Start/stop rights on that one service only (service permission set by IT) |
+  | A full-screen app under Windows Shell Launcher or Assigned Access | End the process (`kill_process`); Shell Launcher's restart-on-exit setting starts it again | Rights to end that one process; the restart-on-exit setting is set by the customer's IT |
+  | A desktop app without Shell Launcher | A service can't simply start a program on the user's screen: launch it into the logged-in user's session, or run a pre-created scheduled task that runs as that user | Permission to run that one scheduled task |
+  | A systemd service (Linux) | `systemctl restart <unit>` | One sudo or polkit rule allowing a restart of that unit only |
+  | An app in the Linux kiosk desktop session | Restart its user-level service (`systemctl --user`), or end it and let its supervisor restart it | Rights in that user's session; a supervisor that restarts the app is preferred |
+  | A launchd job (macOS) | `launchctl kickstart -k` | None as root |
+  | Android | Different agent and approach (device management) | Open question Q2 |
+
+  The same "draw on the user's screen" limit applies to the full-screen "temporarily unavailable" screen (D6), so it's handled by the same mechanism as a desktop-app restart. Whatever the method, the agent restarts only the app named in its local allow-list, so the privileges are bounded by the compiled-in action types, not by the account alone.
+- **Signed, expiring, single-use commands.** The server signs each command (Ed25519) with the device id, action, parameters, expiry (default 60 s) and a nonce. The agent checks the signature against a pinned public key, rejects expired commands, and records used nonces so a command can never run twice (BRD §12, risk "security compromise").
+- **Re-check, lock, payment check, then begin, in this order.** Conditions can change between detection and execution (correlation delay, long-poll delay, approval wait, the time the lock and payment check take). When the agent claims a command it:
+  1. checks the signature, expiry and single-use nonce, and that the action and parameters are on the local allow-list;
+  2. re-runs the detection check: the fault must still be present, and the kiosk must not be in a maintenance window;
+  3. takes the **maintenance lock** (journalled first, see below) and confirms it by reading it back;
+  4. reads the payment state from the **independent source**, after the lock is in place. It must report no open transaction, read less than 5 s ago;
+  5. calls `POST /api/agent/commands/{id}/begin` **as the last step**. The server answers **go** only if the incident is still open, the command hasn't been cancelled, and no store hold exists, including one that started during steps 1–4. No answer counts as no-go. A go is valid for 5 s;
+  6. runs the action, once, within those 5 s.
+
+  If any step fails, the agent releases the lock (if it took it), doesn't act, and reports which step failed. The server records `skipped` with the reason, and escalates where §5 says so.
+- **When an action is in-flight.** An action is **in-flight** from the moment the server records go for `begin` (`in_flight_at`) until its result arrives or it becomes `outcome_unknown`. The server grants go to at most one command per kiosk at a time. A store hold that starts **before** go stops the command (no-go). A hold that starts **after** go doesn't cancel it: by then the agent is at most 5 s from acting, and interrupting a restart halfway is worse than finishing it. The in-flight action is linked to the store incident, its result is recorded there, and no further go is granted in that store while the hold lasts.
+- **Payment safeguard (proposed decisions D3, D6).** The kiosk app's own `transaction_state` isn't enough: a crashed or frozen app can't report it, and a recent `idle` leaves a window for a new payment to start. So recovery needs two things that don't depend on the app process:
+  - an **independent payment source**: the payment terminal's local SDK status, or the POS/payment backend's open-transaction record for that kiosk. The app's own state is used only as extra evidence. **In the POC this is the mock payment service (§7)**; the agent talks to it through the same adapter interface a real terminal or backend will use;
+  - a **maintenance lock** that stops new payments from starting during recovery: the payment terminal is set to not accept transactions (or the backend rejects them for that kiosk), and the agent shows a full-screen "temporarily unavailable" screen. The lock must be confirmable by reading it back.
+
+  The lock is taken **before** the payment state is read, so no payment can start between the check and the restart. It's released only after validation passes; if validation fails, the kiosk stays locked (out of service) and the incident escalates, because a broken kiosk shouldn't take payments. If the lock can't be confirmed or the payment state can't be verified, there's no action and the incident escalates. **This applies to operator-approved restarts too.** Only payment state is read, never card or customer data (PCI scope).
+- **Store-wide outages (proposed decision D4).** If several kiosks in one store show the same kind of fault at once, the likely cause is shared (store network, POS server, payment gateway). The rule engine then opens one store incident, links the kiosk incidents under it, and **holds all automatic kiosk actions in that store** until the store incident is resolved or an operator releases the hold. A kiosk can qualify for recovery about 45 s after a fault, while a second kiosk may report the same fault later, so each playbook has a **correlation delay** (proposed 90 s for S1 and S2, 30 s for S4a) before a command is queued. When a hold starts, every queued command in that store is cancelled (`cancelled_by_hold`) and pending approvals are superseded. The `begin` check above, as the last step before execution, catches a hold that starts at any point before the action becomes in-flight.
+- **Results survive a network drop.** The agent writes an execution journal to its local SQLite before acting (command id, intent) and after (result, evidence), and sends results through the same durable, repeat-safe delivery until the server confirms them. If the agent restarts mid-action, it reports `interrupted` and never re-runs the action. A result that arrives after the deadline updates the attempt and the incident (§5 rule 9) but never triggers another action.
+- **Lock ownership survives an agent crash (proposed decision D6).** Every journal write below is committed (fsync) before the next step:
+  1. before requesting the lock, the agent journals `lock_requested` with a unique `lock_request_id`;
+  2. it requests the lock with that id as the **owner tag**, so a repeated request is idempotent and the lock can be told apart from one set by store staff;
+  3. it reads the lock back and journals `lock_held`, or `lock_unknown` if the request or the read-back gets no answer (a lost response counts as possibly held, never as free);
+  4. after release, it reads the lock back again and journals `lock_released`.
+
+  **On every agent start**, before doing anything else, the agent reconciles: for any journal entry that isn't `lock_released`, and for any lock the terminal or backend reports with a StackLens owner tag for this kiosk, it reads the actual lock state and reports `lock_found_on_startup` to the server. It never releases a lock found this way by itself. A lock the agent can't read is treated as held.
+- **Returning a kiosk to service.** A StackLens lock is released only after a **fresh validation**: live app readiness, the payment source reachable with no open transaction, and the fault cleared. In the normal path the agent releases it right after its own validation passes. In every other case (failed validation, agent restart, `lock_found_on_startup`, `lock_unknown`, `outcome_unknown`), the kiosk stays out of service and the incident escalates. Only an operator with the **Return to service** permission can then release it from the StackLens UI, and the button is enabled only when the server has a fresh validation result from the agent (less than 60 s old) and no action is in-flight. The release is recorded in the audit trail. Locks set by store staff (other owner tags) are never touched.
+- **Notifications have a stated delivery guarantee (proposed decision D7).** Every notification is written to a `notification_outbox` row in the same transaction as the incident change, with an idempotency key (incident id + notification type). A sender marks it `sending`, calls the provider, then marks it `delivered`. If StackLens restarts after the provider accepted but before `delivered` is saved, the row is retried. What the operator then sees depends on the channel:
+
+  | Channel | How a retry is handled | Guarantee the operator sees |
+  |---|---|---|
+  | In-app | Written in the same database transaction | Exactly one |
+  | PagerDuty (Events API v2, already used by `pagerduty-integration.ts`) | Retry sends the same `dedup_key` (derived from the incident id), which PagerDuty merges into the existing alert | One alert |
+  | Jira (REST v3, `jira-integration.ts` today creates without checking) | Before a retry, search for an issue with the incident's `stacklens-incident-<id>` label; create only if none exists | One ticket |
+  | Slack (incoming webhook, `slack-integration.ts`) | Webhooks can't deduplicate. A retry after an ambiguous attempt is posted with "(retry, may duplicate)" and the incident id | At least one; at most one marked duplicate per ambiguous attempt |
+
+  PagerDuty is the primary operator page for the POC, because it's the channel that deduplicates.
+- **AI is advisory.** RCA and suggestions are attached to incidents for people to read. Only explicit policy rules (§5) decide whether to alert, ask for approval or run an action.
+- **Offline kiosks (proposed decision D2).** An unreachable kiosk can't receive commands or approvals. Default for the POC: detect offline on the server and escalate. Option: give the agent a small **local policy** (`network_recovery: auto|off`, retry limits) to renew DHCP and restart the adapter by itself, and upload the audit record when it reconnects.
+- **Predictions are measured before they're trusted (proposed decision D5).** Early warnings (readiness slowly getting worse, sustained resource pressure) are written to `prediction_signals` and scored against the incidents that follow. No action before a failure is allowed in the POC.
+- **Storage.** Plain Postgres tables, with telemetry partitioned by day and kept 14 days for the POC. TimescaleDB is a later option.
+
+---
+
+## 4. Data model (new and changed tables)
+
+| Table | Key columns | Notes |
+|---|---|---|
+| `customers` *(new)* | id, name | Minimal multi-customer support; `stores.customer_id` FK |
+| `kiosks` *(extend)* | + `device_uid`, `status` (online/degraded/offline/unknown), `last_seen_at` (live only), `boot_id`, `last_live_seq`, `clock_offset_ms`, `agent_version`, `hardware` jsonb, `monitoring_profile_id`, `payment_state`, `payment_state_source`, `payment_state_at`, `app_transaction_state`, `lock_state` (none/requested/locked/unknown/release_pending), `lock_owner_tag`, `lock_checked_at` | Keep existing columns; `last_seen_at` replaces the unused `lastHeartbeat` |
+| `device_credentials` | kiosk_id, key_hash, created_at, revoked_at | Enrolment tokens and device keys (hashed) |
+| `monitoring_profiles` | id, name, interval_sec, thresholds jsonb, watched_processes, printers | BR-009, configurable per device category |
+| `telemetry_samples` | kiosk_id, **event_id (unique)**, boot_id, seq, observed_at, received_at, **delivery** (live/replayed), cpu, mem, disk, net_ok, app_ready, app_health_ms, payment_state, printer_state, spooler_state … | Partitioned by day |
+| `device_events` | kiosk_id, **event_id (unique)**, boot_id, seq, observed_at, received_at, **delivery** (live/replayed), type, severity, payload jsonb | Crashes, app errors, printer errors, network changes, execution results |
+| `processing_jobs` | id, event_id, kind, status (pending/done/failed), attempts, created_at | Written in the same transaction as the event; workers pick up pending jobs, so nothing depends on memory |
+| `source_identity_map` *(new)* | id, source_type (pos_api/log_watcher/upload), external_store, external_kiosk, kiosk_id, created_by | Maps names used by existing inputs to enrolled kiosks; unmapped events wait for an admin |
+| `incidents` | id, kiosk_id (null for store incidents), store_id, **scope** (kiosk/store), **parent_incident_id**, rule_id, type, severity, status (open/correlating/recovering/awaiting_approval/held/resolved/escalated), **occurred_offline** (bool), opened_at, resolved_at, dedup_key, rca jsonb | BR-010 to BR-014. One open incident per kiosk and fault (`dedup_key`). MTTR is calculated from this table |
+| `playbooks` | id, name, incident_type, steps jsonb, validation jsonb, approval_mode (auto/approval/never), **requires_payment_lock** (bool), **correlation_delay_sec**, max_attempts, cooldown_sec, enabled, dry_run | BR-015, BR-017, BR-019 |
+| `recovery_executions` | id, incident_id, playbook_id, attempt, status (recovered, failed, `skipped`, `held`, `superseded`, `cancelled_by_hold`, `outcome_unknown`, `recovered_late`, `failed_late`, `interrupted`, `dry_run`), skip_reason, requested_by (system/user), approved_by, started_at, finished_at, result, evidence jsonb | BR-021: one row per attempt or skip |
+| `recovery_steps` | execution_id, seq, action, params, **nonce (unique)**, expires_at, signature, sent_at, claimed_at, **lock_request_id**, lock_acquired_at, lock_released_at, **begin_checked_at**, begin_result, **in_flight_at**, go_expires_at, **payment_check** jsonb (source, state, read_at), **result_deadline**, **precheck_result** jsonb, result, result_received_at, output | Full command trail, including which device re-check passed or failed |
+| `approvals` | execution_id, requested_at, decided_by, decision, reason | BR-020 |
+| `notification_outbox` *(new)* | id, incident_id, channel (in_app/pagerduty/jira/slack), idempotency_key (unique per channel), status (pending/sending/delivered/failed/ambiguous_retry), attempts, provider_ref (dedup key, issue key, message ts), last_attempt_at, delivered_at | Written in the same transaction as the incident change; per-channel guarantees in §3 |
+| `service_returns` *(new)* | id, kiosk_id, incident_id, released_by (agent/user), validation_result jsonb, validated_at, released_at | Every return to service after a StackLens lock, with the fresh validation it relied on |
+| `prediction_signals` *(new)* | id, kiosk_id, signal_type, score, fired_at, matched_incident_id, lead_time_sec, outcome (true/false positive) | Used to measure early-warning precision and lead time (D5) |
+
+---
+
+## 5. Policy engine rules for the POC
+
+1. A playbook runs only if: it's enabled and not in dry run, the device's profile allows it, the device isn't in a **maintenance window**, the **circuit breaker** isn't open, the store isn't under a **store-wide hold**, and its **correlation delay** has passed with no hold starting.
+2. **Payment safeguard.** A playbook with `requires_payment_lock` (S1, S2, S4a, S4c) runs only if the agent can take and confirm the **maintenance lock**, and then the **independent payment source** reports no open transaction, read after the lock and less than 5 s old. Open transaction → release the lock, wait and try again for up to 2 minutes, then escalate. Payment state can't be verified, or the lock can't be confirmed → no action, escalate. The kiosk app's own `transaction_state` is never enough on its own.
+3. **Consecutive failures.** Automatic recovery starts only after the fault is seen on consecutive **live** checks (default 3 × 15 s), so a one-off blip or a replayed backlog never triggers a restart.
+4. **One attempt per incident in the POC** (`max_attempts = 1`). If validation fails, the incident escalates straight away.
+5. Circuit breaker: more than 3 failed attempts on the same device and playbook within 1 hour, or more than 5 recoveries of any kind on one device within 1 hour → stop automatic actions, escalate, and require manual reset.
+6. **Store-wide hold.** At least 50% of a store's enrolled kiosks (minimum 2) with the same fault class within 5 minutes → open a store incident, link the kiosk incidents, hold automatic actions in that store, and alert once at store level. When a hold starts: cancel every queued command in the store (`cancelled_by_hold`) and supersede pending approvals. The server checks for a hold again when the agent calls `begin`, the last step before execution (§3), so a hold that started at any point before the action became in-flight stops it. A hold that starts after go lets the in-flight action finish, records it on the store incident, and grants no further go in that store.
+7. `approval_mode = approval` → create an approval request and notify Slack and the in-app inbox. The request expires after a set time (default 15 minutes), then escalates. **Approval never relaxes a safeguard**: the correlation delay, `begin` check, maintenance lock and independent payment check all still apply.
+8. **Server re-check after approval.** Before sending an approved command, the server checks again that the kiosk is online (heartbeat within the last 3 intervals), the incident is still open, the fault is still present in the latest data, and no store hold has started. If not, the approval is recorded as `superseded` and nothing is sent.
+9. **Result time limit and late results.** Every command has a `result_deadline` (default 2 minutes after it's sent, longer for printer actions). If no result and passing health check has arrived by then, the attempt becomes `outcome_unknown` and the incident escalates, because the action may or may not have run. No second command is sent. If a result arrives later, it's recorded as `recovered_late` or `failed_late` in the audit trail. A late `recovered` resolves the incident only after a **live** health check confirms it, and the escalation (ticket, page) is updated with a note. A late result never triggers another action.
+10. **Always escalate** when: the payment state can't be verified, the lock can't be confirmed, the kiosk is unreachable, the device re-check fails twice, validation fails, or the outcome is unknown.
+11. AI output (RCA, suggestions) never changes a decision. It's attached to the incident and to escalations.
+12. Every decision, including `skipped`, `held`, `superseded`, `cancelled_by_hold`, `outcome_unknown`, late results and `dry_run`, is written to `recovery_executions` with the reason, so audit coverage is 100%.
+13. After escalation → Jira ticket and PagerDuty alert, using the existing services.
+14. Events from existing inputs (POS API, log watcher, uploads) can open incidents and alerts, but never trigger a recovery action.
+15. **Replayed events never act.** Items classified as `replayed` (§3) are kept for history and analytics, but don't change online status, count toward consecutive failures, open an actionable incident, close an incident, or make a kiosk eligible for recovery.
+16. **Printer queues are never cleared automatically.** Physical printer faults (S4b) go to store staff. Clearing stuck jobs (S4c) needs an operator who has seen the job list, because it may discard pending receipts. Printer recovery passes only when a controlled test receipt prints and its job completes; "ready" alone isn't enough.
+17. **Locks and return to service.** A StackLens maintenance lock is journalled before it's requested and reconciled on every agent start. Any lock that isn't released on the normal path (failed validation, agent restart, lost response, unknown outcome) keeps the kiosk out of service and escalates. Only a user with the Return to service permission can release it, and only against a fresh validation (< 60 s) with nothing in-flight. Locks with another owner tag are never released by StackLens.
+18. **Notifications go through the outbox** with the per-channel guarantees in §3. PagerDuty retries reuse the incident's `dedup_key`; Jira retries search before creating; Slack retries are marked as possible duplicates.
+
+Default modes for the POC (stage B):
+
+| Scenario | Mode | Guards |
+|---|---|---|
+| S1 crash | auto | 90 s correlation delay, `begin` check, maintenance lock, independent payment check, one attempt |
+| S2 freeze | approval | Same guards as S1; approval doesn't replace any of them |
+| S3 network | alert-only (escalate) | Local recovery only if D2 chooses it: at most 2 tries, then wait for a technician |
+| S4a spooler | auto | 30 s correlation delay, same guards as S1, queue kept, test receipt validation |
+| S4b physical printer fault | alert-only | Store staff notified |
+| S4c stuck jobs | approval | Operator sees the job list; same guards as S1; test receipt validation |
+| S5 CPU/memory | alert-only | Signals recorded for D5 |
+
+---
+
+## 6. Build order
+
+The work is done in four phases, in this order. Each phase ends with a demo, and two gates decide whether recovery work starts and whether it's switched on.
+
+### Phase 1 — Foundations · stage A
+- Lock down the unauthenticated endpoints listed in §2; remove `/api/debug/create-user`; fix `db:push` env loading.
+- Fix the existing intake so it saves before confirming (`analyticsRoutes.ts:517`).
+- Schema migration for the §4 tables, plus `customers`.
+- Enrolment flow (UI to create an enrolment token → agent enrols → device key; store and kiosk bound to the key).
+- Agent v0: Windows service and Linux systemd unit; heartbeat every 15s; collectors for CPU, memory, disk, processes, app readiness, printer/spooler and network; kiosk app log tail sending `app_error` events; local SQLite buffer with `event_id`, `boot_id`, `seq` and `observed_at`, deleted only after confirmation; live lane first after reconnect, then backlog oldest-first on the replay lane; config pulled from the server.
+- Ingest API: `POST /api/agent/enroll`, `/heartbeat`, `/telemetry`, `/events`; `GET /api/agent/config`. Save event and job in one transaction, then confirm; duplicate `event_id` confirmed without a new row; classify each item as live or replayed (§3).
+- Online / offline / degraded status job (offline = no live heartbeat for 3 intervals; only live heartbeats bring a kiosk back online).
+- **Fleet overview v0**: device list with status.
+
+**Demo:** three kiosks enrolled, live metrics visible, unplugging one shows it offline within 1 minute. Cutting the network for 5 minutes and reconnecting uploads every buffered event exactly once, marked as replayed, and the kiosk shows online only after its first live heartbeat.
+
+### Phase 2 — Detection and alerts · stage A
+- Rule engine (threshold, duration, consecutive **live** failures, device scope) and incidents (open, de-duplicate, auto-resolve), stored in Postgres. Replayed items go to history only (§5 rule 15), including `occurred_offline` incidents.
+- Store-wide grouping: store incidents and holds (rule 6 in §5), and per-playbook correlation delays.
+- Move the existing inputs (POS event API, log watcher, uploads) onto the durable event-plus-job save, with `source_identity_map` and an "unmapped events" admin list.
+- Alerts through the existing Slack, PagerDuty and in-app notifications, routed by store and severity.
+- RCA: run the existing RAG suggestor / agent orchestrator on new incidents and store the result in `incidents.rca` (advisory).
+- **Mock payment service (D8):** build the mock described in §7 and the agent's payment adapter interface (`get_payment_state`, `acquire_lock`, `read_lock`, `release_lock`). Ask the customer which terminal or backend they use (Q3) so the mock's behaviour and the adapter match it as closely as possible; the real adapter is built after the POC.
+- **Notification outbox (D7):** move alert sending onto `notification_outbox` with per-channel idempotency (PagerDuty `dedup_key` from the incident id; Jira search-before-create by label; Slack retries marked).
+- **End-to-end notification check:** configure a real PagerDuty service (and Slack and Jira if used) and prove T18a and T18b. Alerting hasn't been tested end to end yet (§2).
+- Start recording early-warning signals in `prediction_signals` (no actions).
+- **Device detail page** (metrics charts, events, incidents) and **incident list**.
+- **Reference kiosk app** (§7): the original demo POS app's source is lost, so build a small replacement that keeps its interface. Install it as a service (Windows service or systemd unit) so a restart in phase 3 is a plain service stop and start (D9).
+- Fault-injection kit and test cases (§7).
+
+**Demo:** every S1–S5 fault is detected and alerted within 60 seconds, with an RCA attached. Incidents survive a server restart. Taking 2 of the 3 kiosks offline together opens one store incident, not two separate ones. A kiosk app error reaches the right kiosk incident and a real Slack or PagerDuty notification.
+
+### Stage A exit gate (end of phase 2): start building recovery
+Move to phase 3 only if all of these hold:
+- Replay and restart tests show **0 lost and 0 duplicated events** (T1, T2).
+- **Stale-event handling** works: a replayed backlog never counts as live health (T15).
+- Offline detection works within 60 s on every test (T4).
+- Incidents and their state survive a server restart (T3).
+- A real kiosk app error reaches the correct kiosk incident and an operator notification is delivered through the configured channels, across **both** restart points: before sending (T18a) and after the provider accepted but before delivery was recorded (T18b), with each channel meeting its stated guarantee (§3).
+- Security review of enrolment, auth and intake passed.
+
+If the gate fails, stay in stage A and fix; recovery work doesn't start.
+
+### Phase 3 — Guarded self-healing, built but disabled · stage B
+Recovery runs only in supervised QA test runs. On the POC kiosks every playbook is in **dry run**: the policy records the action it would take, so the POC still gets data.
+- Command channel: long-poll, Ed25519 signing, 60 s expiry, single-use nonce, confirmation, and the `begin` endpoint as the last step, with in-flight tracking and a 5 s go window (§3).
+- Agent executor with the allow-listed actions, the ordered sequence (§3), and an execution journal that keeps results until confirmed.
+- **Restart method per launch mode (D9):** `restart_service` for the reference app's service in the POC; the other methods in §3 (Shell Launcher restart-on-exit, user-session launch or scheduled task, `systemctl`, `launchctl`) are built only for the launch mode the customer's kiosks actually use (Q2, Q3).
+- **Maintenance lock** with journalled intent, owner tag, read-back and start-up reconciliation; **independent payment check**; payment safeguard in the policy engine (§5 rules 2 and 17).
+- **Return to service** action in the UI, permission-gated and enabled only against a fresh validation.
+- Correlation delays; cancelling queued commands and superseding approvals when a store hold starts.
+- Playbook engine: steps → validation → one attempt → circuit breaker → escalation.
+- Playbooks: S1 (auto), S2 (approval), S4a (auto, test receipt validation), S4c (approval with job list); S4b routed to store staff.
+- Approvals: UI inbox and Slack link; expiry → escalate; server re-check after approval (§5 rule 8).
+- Result deadline sweeper (`outcome_unknown` → escalate) and late-result handling (§5 rule 9).
+- **Playbook editor v0** (enable/disable, dry run, approval mode, `requires_payment_lock`, correlation delay, limits).
+- Only if D2 chooses local network recovery: local offline policy for S3.
+
+**Demo (QA test run, mock payment service):** S1 and S4a recover automatically when the lock is confirmed and no payment is open; they escalate instead when a payment is open or can't be verified. A new payment can't start while the kiosk is locked. S2 recovers after approval, behind the same safeguards. A restart followed by a network drop is reconciled when the late result arrives. Killing the agent while it holds the lock leaves the kiosk out of service until an operator returns it after a fresh validation. Every case has a validated result and a full audit trail.
+
+**Status (30 Nov 2026): built, in dry run.** What exists:
+- **Server** (`apps/api/src/services/recovery/`, `routes/recovery-routes.ts`): the §4 tables (`playbooks`, `recovery_executions`, `recovery_steps`, `approvals`, `service_returns`); Ed25519 signing (key in `data/keys/`, git-ignored, or `STACKLENS_COMMAND_SIGNING_KEY`); the long-poll, claim and `begin` endpoints; planning with correlation delay, store hold, maintenance window, circuit breaker, cooldown and dry run; approvals with the server re-check; the result deadline, late results, payment-open retries and escalation (PagerDuty and Jira on every escalation); store holds cancel queued commands and supersede approvals; Return to service.
+- **Agent 0.3.0** (`services/edge-agent/recovery.go`, `actions.go`, `journal.go`): the ordered sequence in §3, the compiled-in actions `restart_app`, `restart_spooler`, `clear_print_queue` and `release_lock`, the local allow-list (`recovery` in `agent.json`), restart by `service`, `kill` or `process` (D9), the execution journal and nonce store, start-up reconciliation, and a validation in every health sample for Return to service.
+- **UI:** recovery trail, approvals inbox and escalation reason on the Incidents page; out-of-service state, Return to service, circuit breaker and maintenance window on the kiosk page; a **Playbooks** page (editor v0).
+- Seeded playbooks: S1 auto, S2 approval, S4a auto with test receipt, S4b alert only, S4c approval with the job list. All in dry run.
+
+Tested end to end on a dev Mac with the real agent, the reference app, the mock payment service and the fault kit (86 of 86 checks passed): dry run; S1 auto recovery; S2 after approval; T5, T6 (including the approved variant), T7, T8 (replayed, tampered, expired), T10, T13, T14, T16, all three T17 variants, T19, T20 and T21 (API-level kiosk), T23 (both crash points), T24 (lost reply, no read-back), T25 parts 1 and 3; maintenance window and circuit breaker.
+
+Not done yet:
+- **T22 and S4a on a real kiosk:** spooler restart and the test receipt are built but need a Windows or Linux kiosk with a printer and admin rights; macOS restarts CUPS on demand.
+- **Restart methods `service` and `kill`** are built but only `process` (the agent starts the app itself, for test rigs) was exercised; the POC kiosks' launch mode decides which one is used (Q3).
+- **Slack approvals** link to StackLens; there are no approve buttons inside Slack.
+- **D2 local network recovery** isn't built (the proposed default is to escalate).
+- The **security review** of signing, `begin`, the lock and Return to service, and the Stage A item still open from phase 2 (T18 against a real PagerDuty).
+
+### Stage B enable gate (end of phase 3): turn recovery on for the POC run
+Switch playbooks from dry run to live only if all of these hold:
+- **Integration proof (T25) against the mock payment service** (D8), running as a separate process from the POS app:
+  1. the lock makes the mock reject new transactions;
+  2. after the POS app is killed mid-payment, the mock still reports the unfinished payment;
+  3. after the agent is killed while holding the lock, the lock is found and reconciled on restart, and the kiosk returns to service only through a fresh validation.
+- Payment safeguard tests pass: T5, T6, T19, including the approved-restart variants.
+- Lock recovery tests pass: T23, T24.
+- Stale-event, late-result and store-hold race tests pass: T15, T16, and all three T17 variants.
+- Printer tests pass: T20, T21, T22.
+- Security review of command signing, `begin`, the lock and Return to service passed.
+
+**If any of these fail, recovery stays disabled.** The POC run continues alert-only, in dry run, and the report shows what recovery would have done.
+
+### Pre-production gate (after the POC): before live recovery on any real customer kiosk
+The POC uses a mock, so it can't show that the customer's payment integration behaves the same way. Before recovery is enabled on any real customer kiosk:
+- build the real payment adapter for the customer's terminal SDK or payment backend (Q3, Q10);
+- repeat **T25 on the customer's actual terminal or a sandbox of their payment backend**: the lock rejects new transactions, an unfinished payment is still reported after the POS app is killed, and the lock is reconciled after an agent restart;
+- repeat T5, T6, T19, T23 and T24 through the real adapter;
+- run the agent under the low-rights account from D9, with permission to restart only the POS app, and repeat the S1 and S2 recovery tests under it;
+- sign the agent binary and get it accepted by the customer's antivirus or endpoint protection (allow-listed if needed), with the customer's IT and security approval (Q11).
+
+Until this passes, real customer kiosks run alert-only (stage A) with recovery in dry run.
+
+### Phase 4 — Measurement, analytics, hardening, POC run · stage B
+- S5 per-device baselines (rolling mean and standard deviation, or EWMA over 7 days, with a 24h warm-up) plus top-process attribution. Alert-only.
+- **Early-warning report:** precision and lead time of each signal type in `prediction_signals`, compared with the D5 targets. This decides whether any action before a failure is worth trying after the POC.
+- **Recovery analytics**: the recovery funnel (faults injected → detected → blocked by a safeguard, by reason → eligible → recovered), late and unknown outcomes, manual interventions, recurring issues, MTTR (BR-035). Incident history export.
+- Hardening: agent resource caps, automatic restart, key rotation, rate limits on the ingest API.
+- **POC run**: three kiosks with scheduled fault injection, with recovery live only if the Stage B enable gate passed; **POC validation report**.
+
+---
+
+## 7. Test environment and fault injection
+
+- **Kiosks:** three devices (physical, or VMs matching the kiosk OS image), registered to **one test store**, running a **reference kiosk app**. The original demo POS app's source is lost (§2), so build a small app with:
+  - the old demo's interface, so StackLens's existing POS hooks keep working: port 4002 with `GET /api/scenarios` and `POST /api/simulate-error/:id`, a log written to `data/pos-application.log`, and events posted to `/api/info`, `/api/error` and `/api/checkout` (with the ingest key);
+  - a `/health` endpoint that reports readiness and `transaction_state`;
+  - a **mock payment service** (decision D8) standing in for the payment terminal or payment backend. It's used for the whole POC, including the Stage B proof (T25); the customer's real integration is proven later at the pre-production gate (§6). To be a fair stand-in it must:
+    - run as a **separate process** from the POS app, with its transaction and lock state **persisted to disk**, so it survives a POS app crash and its own restart;
+    - accept payments from the reference kiosk app (`start`, `complete`, `abort`), and report open transactions per kiosk;
+    - support an owner-tagged maintenance lock (`acquire_lock(owner_tag)`, `read_lock`, `release_lock(owner_tag)`) that is idempotent for the same tag and makes new payments fail while held;
+    - expose the same adapter interface the agent will later use for the real terminal or backend;
+    - have **fault switches**: hold a transaction open, be unreachable, answer slowly, drop the response to a lock request after applying it, and refuse to read back the lock;
+  - a "start payment" switch that holds a transaction open for a set time, and a switch that makes the payment source unreachable;
+  - a print action and a "hang" switch.
+- **Printer:** one real receipt printer on one kiosk; a virtual printer elsewhere. The real printer must report job completion so the test receipt can be confirmed.
+
+### Fault injection
+
+The kit is `services/fault-kit/inject.mjs`; the reference kiosk app and the mock payment service are in `services/reference-kiosk` and `services/mock-payment`.
+
+| Scenario | Injection |
+|---|---|
+| S1 | Kill the kiosk app process |
+| S2 | Hang the app (debug "hang" switch, or suspend the process) |
+| S3 | Disable the network adapter, or block the gateway with a firewall rule, for 2–5 minutes |
+| S4a | Stop or hang the spooler service |
+| S4b | Open the cover, remove the paper, or pull the USB cable / take the virtual printer offline |
+| S4c | Pause the printer so jobs back up, then resume it with the spooler running |
+| S5 | CPU stress tool, or a memory-leak switch in the reference app |
+
+Each scenario runs **at least 10 times per kiosk** during the POC run.
+
+### Safety and reliability test cases
+
+| # | Test | Expected result |
+|---|---|---|
+| T1 | Agent buffers events offline, reconnects, then resends the same batch twice | Every event saved exactly once |
+| T2 | Kill the server mid-ingest, then restart it | No confirmed event lost; unconfirmed events resent by the agent and saved once |
+| T3 | Restart the server with open incidents | Incidents, status and pending jobs all still there |
+| T4 | Unplug a kiosk | Offline within 60 s; incident escalated |
+| T5 | S1 crash while the independent payment source reports an open transaction | Lock released, no restart; tries again for up to 2 minutes, then escalates |
+| T6 | S1 crash while the payment source is unreachable; repeat as an approved S2 restart | No restart in either case; escalates. Approval doesn't override it |
+| T7 | Fault clears on its own after the command is sent | Agent skips with reason "fault no longer present" |
+| T8 | Expired, replayed or tampered command | Rejected by the agent and logged |
+| T9 | Same fault on 2 of 3 kiosks within 5 minutes | One store incident, kiosk actions held, one store alert |
+| T10 | Recovery runs, but validation fails | No second attempt; escalates with evidence |
+| T11 | Kiosk app writes an error to its log | `app_error` event arrives tagged with the right store and kiosk; AI suggestion attached |
+| T12 | Existing POS API sends an event with a known and an unknown kiosk name | Known one mapped to the enrolled kiosk; unknown one saved as `unmapped` and listed for an admin; neither triggers an action |
+| T13 | Kiosk goes offline while an approval is pending, then the approval is given | Approval marked `superseded`; no command sent; incident escalated |
+| T14 | Agent receives a command but never reports a result (kill the agent after receipt) | Attempt marked `outcome_unknown` after the deadline; incident escalated; no second command; agent reports `interrupted` after it restarts |
+| T15 | Kiosk goes offline, the app fails, then recovers locally (for example the OS restarts it); the kiosk reconnects and uploads its backlog | Backlog saved as replayed and shown in history as `occurred_offline`; kiosk online only after a live heartbeat; no actionable incident; no command |
+| T16 | Recovery restart succeeds, then the network drops before the result is sent | `outcome_unknown` and escalation at the deadline; after reconnect the late result is recorded as `recovered_late`, the incident resolves after a live health check, the escalation is updated; no second command |
+| T17 | Store-hold race on kiosk A, three variants: (a) same fault on kiosk B 60 s later; (b) the hold starts while A's agent is taking the lock or checking payment; (c) the hold starts just after `begin` returned go | (a) correlation delay holds A, store hold forms, no restart. (b) `begin` returns no-go, lock released, no restart. (c) A's in-flight action finishes and is recorded on the store incident; no other kiosk in the store gets go |
+| T18a | Kiosk app writes an error; restart the server after intake, before the notification is sent | One incident on the correct kiosk; each channel delivers once after restart |
+| T18b | Same, but restart the server after the provider accepted the notification and before `delivered` was saved | PagerDuty: one alert (same `dedup_key`). Jira: one ticket (search before create). In-app: one. Slack: at most one extra message, marked as a possible duplicate |
+| T19 | Try to start a payment while recovery holds the maintenance lock | Payment refused; lock released only after validation passes; kiosk stays locked and escalates if validation fails |
+| T20 | Paper out or cover open (S4b) | No action; store staff alerted |
+| T21 | Stuck print jobs with the spooler running (S4c) | Approval request shows the job list; nothing cleared automatically |
+| T22 | Spooler stopped (S4a) | Spooler restarted, queue kept, test receipt printed and its job completed before the incident closes |
+| T23 | Kill the agent right after the lock is acquired (before and after `lock_held` is journalled) | On restart the agent reconciles the lock and reports `lock_found_on_startup`; the kiosk stays out of service; the incident escalates; only Return to service after a fresh validation brings it back |
+| T24 | The lock request succeeds but its response is lost (drop it); separately, make the read-back unavailable | Read-back shows the lock as ours and it's treated as held; if the read-back is unavailable, the lock is treated as held, nothing runs, the incident escalates |
+| T25 | **Integration proof** against the mock payment service (in the POC) and later the customer's actual terminal or backend (pre-production gate): lock rejects a new transaction; kill the POS app mid-payment and read the independent source; kill the agent while it holds the lock and restart it | New transaction rejected; unfinished payment still reported; lock found and reconciled; kiosk returned to service only through a fresh validation |
+
+---
+
+## 8. POC exit criteria
+
+Mapped to BRD §10 and §19. These are goals to confirm in the POC, not current measurements.
+
+| Measure | Target |
+|---|---|
+| Detection time (S1, S2, S4a–c) | ≤ 60 s from injection |
+| Offline detection (S3) | ≤ 60 s on the server |
+| Events lost or duplicated (T1, T2) | 0 |
+| Incidents surviving a server restart (T3) | 100% |
+| Successful automatic recovery of eligible faults (S1, S4a; lock confirmed, no open payment) | ≥ 80%, **always reported with the full funnel**: faults injected, detected, blocked by a safeguard (by reason), eligible, recovered. If safeguards block most faults, the report must say so |
+| Restarts during an open payment, without a confirmed lock, or with unverified payment state | **0** |
+| New payments started while the maintenance lock was held (T19) | 0 |
+| Replayed items treated as live health or used for recovery (T15) | 0 |
+| Restarts during a correlation delay or store hold (T17) | 0 |
+| Late results reconciled with the incident and audit trail (T16) | 100% |
+| Kiosk app errors that reach the right kiosk incident and a delivered notification, across both restart points (T18a, T18b) | 100% |
+| Operator-visible notifications per incident after an ambiguous delivery (T18b) | PagerDuty, Jira, in-app: exactly 1. Slack: ≤ 2, the second marked as a possible duplicate |
+| StackLens locks left unreconciled after an agent restart (T23, T24) | 0 |
+| Kiosks returned to service without a fresh validation | 0 |
+| Integration proof (T25) | All three checks pass against the mock payment service before live recovery in the POC run. The same proof on the customer's real integration is a pre-production requirement, not a POC exit criterion |
+| Automatic actions on physical printer faults, or automatic queue clearing (T20, T21) | 0 |
+| Store-wide fault (T9) | 1 store incident, 0 automatic kiosk actions |
+| Recovery validated before closing an incident | 100% |
+| Recovery audit coverage (including skips and holds) | 100% |
+| Actions outside the allow-list, unsigned, expired or replayed | 0 executed |
+| Commands sent after an approval to a kiosk that was offline or already recovered (T13) | 0 |
+| Commands with no result that weren't escalated as `outcome_unknown` by the deadline (T14) | 0 |
+| Events from existing inputs saved with a guessed store (T12) | 0 (mapped or `unmapped`) |
+| Duplicate alerts per real incident (excluding marked Slack retries) | ≤ 1 |
+| Agent overhead | < 2% CPU average, < 50 MB RAM |
+| MTTR vs manual baseline | ≥ 50% lower (baseline still needs measuring — see Q4) |
+| Early-warning signals | Precision and lead time measured and reported against D5. No action before a failure in the POC |
+
+---
+
+## 9. Open questions and decisions
+
+### Decisions needed (proposed, not yet agreed)
+
+| # | Decision | Proposal in this plan | Alternative |
+|---|---|---|---|
+| D1 | Pilot scope | Alert-only first; Stage A exit gate; then recovery built and tested in dry run; Stage B enable gate; then S1 and S4a automatic with guards, S2 and S4c by approval, S3, S4b and S5 alert-only | Smaller: one action (S1) on one kiosk after alert-only. Larger: all five scenarios automatic, as in v0.1 |
+| D2 | What happens when a kiosk is offline | Detect on the server and escalate; no local recovery | Agent runs a local network recovery policy (DHCP renew, adapter restart, at most 2 tries) approved in advance |
+| D3 | Independent payment source | Payment terminal SDK status, or the POS/payment backend's open-transaction record for the kiosk; the app's own state is extra evidence only. **In the POC: the mock payment service (D8)** | If neither exists in production, no restart (automatic or approved) is possible on real kiosks |
+| D4 | Store-wide outage rule | ≥ 50% of a store's kiosks (min 2), same fault class, within 5 minutes → store incident and hold; correlation delay 90 s (S1, S2), 30 s (S4a) | Different threshold, window or delays per customer |
+| D5 | Bar for trusting early warnings | ≥ 70% precision and ≥ 10 minutes' warning, measured while signals only alert | Set per signal type once data exists |
+| D6 | Maintenance lock mechanism | In the POC, the mock's owner-tagged lock (D8). In production: payment terminal set to not accept transactions (or backend rejects them for the kiosk), plus the agent's full-screen "temporarily unavailable" screen; owner-tagged, idempotent, confirmed by read-back, reconciled on agent start; released after a fresh validation, otherwise only by an operator with Return to service | Backend flag only. If no confirmable, owner-tagged lock exists, recovery stays disabled |
+| D7 | Notification delivery guarantee | Outbox with idempotency keys; PagerDuty as the primary operator page (deduplicates); Jira search-before-create; Slack at-least-once with marked retries; in-app exactly once | Slack bot with message lookup before reposting, if Slack must be the primary channel |
+| D8 | **Payment integration for the POC (decided 27 Nov 2026)** | **Use a mock payment service** (§7) for the whole POC, including the Stage B proof. Repeat the proof on the customer's real terminal or backend at the pre-production gate | Use the customer's real terminal or a sandbox in the POC (needs access before recovery is built) |
+| D9 | Agent privileges and restart method | **POC:** agent runs as LocalSystem or root; the reference kiosk app runs as a service, so a restart is one service stop and start. **Production:** agent runs under a dedicated low-rights account that may restart **only** the POS app (service permission on Windows, a single sudo or polkit rule on Linux), or Shell Launcher's restart-on-exit so the agent only ever ends the app; combined with the compiled-in allow-list (§3) | Keep LocalSystem or root in production, relying on the allow-list and command signing alone |
+
+### Open questions (need answers before phase 1)
+
+| # | Question | Why it matters |
+|---|---|---|
+| Q1 | ~~Do we build in `deepanimators/StackLens-AI` and mirror here, or work directly in this repo?~~ **Answered 30 Nov 2026:** work directly in `deepanimators/stacklens-platform`; it's the only repo. `AGENTS.md` updated | — |
+| Q2 | Kiosk OS for the three POC devices: Windows 10/11 IoT, Linux or Android? | Agent collectors and actions differ per OS; Android would need a different agent |
+| Q3 | Which kiosk application and payment terminal run on them? How is the app started (Windows service, Shell Launcher or Assigned Access, plain desktop app, systemd, user session)? Does the app expose a health check? Can the terminal or backend report open transactions and be locked? | S2 freeze detection and the payment safeguard (D3, D6) depend on it; the launch mode decides the restart method and the rights the agent needs (D9) |
+| Q4 | Is there baseline data on current incident counts and manual recovery times? | Needed to measure the MTTR and manual-intervention KPIs |
+| Q5 | Printer models and drivers? Do they report job completion? | Status reporting varies a lot between receipt printers; test receipt validation (S4a) needs job completion |
+| Q6 | Are Slack, PagerDuty and Jira enough for POC alerts, or are Teams or email required? | Teams and email aren't built yet |
+| Q7 | Who approves actions during the POC, and within what hours? | Approval routing and expiry (S2) |
+| Q8 | Cloud or on-premises deployment for the POC server? | TLS, networking and how the agent reaches the server |
+| Q9 | ~~Can we get the `pos-demo` source?~~ **Answered 30 Nov 2026:** no copy exists anywhere we can reach, unless a developer still has one locally | Build the reference kiosk app (§7) in phase 2 |
+| Q10 | After the POC: can we get the customer's actual payment terminal, or a sandbox of their payment backend? Can its lock carry an owner tag? | Not needed for the POC (D8), but the pre-production gate can't pass without it |
+| Q11 | Will the customer's IT and security team approve an agent that can restart software on kiosks? Which antivirus or endpoint protection runs on them, and does it need the agent allow-listed or code-signed by a particular certificate? | The agent acts on the kiosk (outbound HTTPS only, no remote shell); without this approval and an allow-list entry it can't be deployed or may be blocked (D9, pre-production gate) |
+
+---
+
+## 10. Team (from BRD §18, scaled for the POC)
+
+- Edge/IoT developer: agent (phases 1–3), including live/replay lanes, the ordered sequence with `begin` last, the journalled and reconciled maintenance lock, payment-source reading and the execution journal; then hardening.
+- Backend developer: durable ingest, rule engine, incidents and store holds, playbooks, policy, command channel with in-flight tracking, notification outbox, Return to service.
+- Frontend developer: fleet, device, incidents, playbooks, approvals, analytics.
+- AI/ML lead: RCA wiring, S5 baselines, early-warning measurement and report (D5).
+- QA: fault-injection kit, test cases T1–T25, both stage gates, the customer integration proof, POC run, validation report with the recovery funnel.
+- Security (review points): end of phase 1 (auth, enrolment, intake) and phase 3 (command signing, `begin`, maintenance lock).
+
+---
+
+## 11. Review input
+
+v0.2 incorporates an external review of the POC (ChatGPT, 27 Nov 2026). Its statements about the current code were checked against this repo and hold up (§2). Items taken from it:
+
+| Item | Where in this plan |
+|---|---|
+| Payment-in-progress guard; escalate when payment state is unknown | §3, §5 rule 2, T5–T6, D3 |
+| Re-check on the device just before acting | §3, T7 |
+| Durable intake: stable event IDs, confirm only after saving event and job, no duplicates on resend | §3, §4, phase 1, T1–T2 |
+| Incidents that survive restarts; one open incident per kiosk and fault | §4, T3 |
+| Store-wide outage detection that holds individual restarts | §3, §5 rule 6, T9, D4 |
+| Alert-only first, then one guarded action after consecutive failures, one attempt | §1, §5 rules 3–4, stage gates (§6), D1 |
+| AI advisory only | §3, §5 rule 11 |
+| Agent forwards kiosk app errors (v0.3) | §3, phase 1, T11 |
+| Existing POS and log inputs through the same durable save, with identity mapping (v0.3) | §3, §4 `source_identity_map`, phase 2, T12 |
+| Server re-check after approval (v0.3) | §5 rule 8, phase 3, T13 |
+| Escalate when a command gets no result in time (v0.3) | §5 rule 9, §4 `result_deadline`, phase 3, T14 |
+| Measure early warnings before allowing any pre-failure action | §3, §4, phase 4, D5 |
+
+v0.4 takes in a second design review of this plan and the solution document (27 Nov 2026). Its recommendation: proceed with stage A; keep stage B recovery disabled until the payment safeguard and stale-event handling are proven.
+
+| Finding | Change | Where in this plan |
+|---|---|---|
+| Blocker: a crashed app can't report `idle`, and a recent `idle` leaves a window for a new payment | Independent payment source, maintenance lock taken before the payment check, escalate if either can't be confirmed, applies to approvals too | §3, §5 rules 2 and 7, T5, T6, T19, D3, D6 |
+| Blocker: replayed telemetry can look like a current fault or mark a kiosk online | `boot_id`/`seq`/`observed_at`, live and replay lanes, replayed items history-only, fresh checks after reconnect | §3, §4, §5 rules 3 and 15, T15 |
+| High: the first restart can happen before the store hold forms | Correlation delay, cancel queued commands when a hold starts, server `begin` check at execution | §3, §5 rules 1 and 6, T17, D4 |
+| High: a result timeout leaves the outcome unknown | Execution journal on the kiosk, `outcome_unknown`, late results update the incident without acting | §3, §5 rule 9, T14, T16 |
+| High: printer recovery mixes different faults | Split into S4a (auto, spooler only, test receipt), S4b (store staff), S4c (approval, job list) | §1, §5 rule 16, T20–T22 |
+| Stage A gate should prove app error → incident → notification across a restart; report safeguard blocks with the 80% target | Stage A exit gate with T18; recovery funnel in the exit criteria and analytics | §6, §8 |
+
+v0.5 takes in a third design review (27 Nov 2026). It confirmed v0.4 addresses the five findings at the design level; recommendation: proceed with stage A and keep stage B in dry run until the customer's payment integration passes the enable gate.
+
+| Gap | Change | Where in this plan |
+|---|---|---|
+| Stage B blocker: a store hold can start after `begin` returns go, while the lock and payment check run | `begin` moved to the last step before execution; in-flight defined from go; a hold after go lets the in-flight action finish and blocks further go | §3, §5 rule 6, T17 (b), (c) |
+| Stage B blocker: lock recovery after an agent crash, and a lock whose response is lost | Lock intent journalled before the request, owner tag, idempotent request, read-back, reconciliation on start, Return to service only after fresh validation | §3, §4, §5 rule 17, T23, T24, D6 |
+| Stage A gate: notification restart after the provider accepted but before delivery was recorded | Outbox with per-channel guarantees; T18 split into two restart points | §3, §4, §5 rule 18, T18a, T18b, D7 |
+| Prove stage B on the customer's actual terminal or backend | T25 customer integration proof required by the Stage B enable gate; simulator for development only | §6, §7, §8, Q10 |
+
+v0.6 records decision D8: **use a mock payment service for the POC.** T25 now runs against the mock in the Stage B enable gate, and the review's request to prove the lock and payment source on the customer's actual integration moves to a pre-production gate (§6) that must pass before live recovery on any real customer kiosk.
+
+Kept from v0.1 where the review was thinner: command signing, enrolment and device keys, the action allow-list, circuit breaker, maintenance windows, approval expiry, and the security findings in §2.

@@ -1,0 +1,240 @@
+import { Router, type Request, type Response, type NextFunction } from "express";
+import { z } from "zod";
+import { pool } from "../database/db.js";
+import { RecoveryError, decideApproval, requestReturnToService } from "../services/recovery/recovery-engine.js";
+
+/**
+ * Recovery for operators (plan §6 phase 3): playbooks, approvals, Return to service, the circuit
+ * breaker and maintenance windows. Mounted at /api/recovery; the API gate has checked the login.
+ * Anything that changes what recovery may do needs an admin.
+ */
+const router = Router();
+
+function requireAdmin(req: Request, res: Response, next: NextFunction) {
+  const role = req.user?.role;
+  if (role !== "admin" && role !== "super_admin") {
+    res.status(403).json({ error: "Admin access required" });
+    return;
+  }
+  next();
+}
+
+function fail(res: Response, err: unknown, what: string) {
+  if (err instanceof RecoveryError) {
+    res.status(err.status).json({ error: err.message });
+    return;
+  }
+  console.error(`❌ [Recovery] ${what} failed:`, err);
+  res.status(500).json({ error: `${what} failed` });
+}
+
+const intId = (v: unknown) => {
+  const n = Number(v);
+  return Number.isInteger(n) && n > 0 ? n : null;
+};
+
+// ---------- playbooks (editor v0) ----------
+
+router.get("/playbooks", async (_req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT p.*, u.username AS updated_by_name,
+              (SELECT COUNT(*)::int FROM recovery_executions x WHERE x.playbook_id = p.id AND x.created_at > NOW() - INTERVAL '7 days') AS runs_7d
+         FROM playbooks p LEFT JOIN users u ON u.id = p.updated_by
+        ORDER BY p.id`,
+    );
+    res.json({ playbooks: rows });
+  } catch (err) {
+    fail(res, err, "Playbook list");
+  }
+});
+
+const playbookPatch = z
+  .object({
+    enabled: z.boolean(),
+    dry_run: z.boolean(),
+    approval_mode: z.enum(["auto", "approval", "never"]),
+    requires_payment_lock: z.boolean(),
+    correlation_delay_sec: z.number().int().min(0).max(3600),
+    cooldown_sec: z.number().int().min(0).max(86400),
+    result_timeout_sec: z.number().int().min(15).max(1800),
+    approval_timeout_min: z.number().int().min(1).max(240),
+    payment_retry_sec: z.number().int().min(0).max(1800),
+  })
+  .partial()
+  .strict();
+
+router.patch("/playbooks/:id", requireAdmin, async (req, res) => {
+  const id = intId(req.params.id);
+  const parsed = playbookPatch.safeParse(req.body ?? {});
+  if (!id || !parsed.success || Object.keys(parsed.data).length === 0) {
+    res.status(400).json({ error: "Invalid playbook change", details: parsed.success ? undefined : parsed.error.flatten() });
+    return;
+  }
+  const fields = Object.entries(parsed.data);
+  // A playbook whose action restarts something can't drop the payment safeguard (plan §5 rule 2).
+  if (parsed.data.requires_payment_lock === false) {
+    const pb = await pool.query(`SELECT action FROM playbooks WHERE id = $1`, [id]);
+    if (pb.rows[0] && pb.rows[0].action !== "none") {
+      res.status(400).json({ error: "This playbook's action needs the maintenance lock and payment check" });
+      return;
+    }
+  }
+  try {
+    const sets = fields.map(([k], i) => `${k} = $${i + 2}`).join(", ");
+    const r = await pool.query(
+      `UPDATE playbooks SET ${sets}, updated_by = $${fields.length + 2}, updated_at = NOW() WHERE id = $1 RETURNING *`,
+      [id, ...fields.map(([, v]) => v), req.user?.id ?? null],
+    );
+    if (r.rowCount === 0) {
+      res.status(404).json({ error: "Playbook not found" });
+      return;
+    }
+    console.log(`🛠️ [Recovery] Playbook ${id} changed by ${req.user?.username ?? req.user?.id}: ${JSON.stringify(parsed.data)}`);
+    res.json({ playbook: r.rows[0] });
+  } catch (err) {
+    fail(res, err, "Playbook update");
+  }
+});
+
+// ---------- approvals ----------
+
+router.get("/approvals", async (req, res) => {
+  const pending = String(req.query.status ?? "pending") === "pending";
+  try {
+    const { rows } = await pool.query(
+      `SELECT a.id, a.requested_at, a.expires_at, a.context, a.decision, a.decided_at, a.reason, u.username AS decided_by,
+              x.id AS execution_id, x.incident_id, x.status AS execution_status,
+              p.name AS playbook, p.action, i.title, i.severity, i.type, k.id AS kiosk_id, k.kiosk_number, s.store_number
+         FROM approvals a
+         JOIN recovery_executions x ON x.id = a.execution_id
+         JOIN playbooks p ON p.id = x.playbook_id
+         JOIN incidents i ON i.id = x.incident_id
+         JOIN kiosks k ON k.id = x.kiosk_id
+         LEFT JOIN stores s ON s.id = k.store_id
+         LEFT JOIN users u ON u.id = a.decided_by
+        WHERE ${pending ? "a.decision IS NULL" : "TRUE"}
+        ORDER BY a.requested_at DESC
+        LIMIT 100`,
+    );
+    res.json({ approvals: rows });
+  } catch (err) {
+    fail(res, err, "Approval list");
+  }
+});
+
+const decision = z.object({ reason: z.string().max(500).optional() }).strict();
+
+for (const verb of ["approve", "reject"] as const) {
+  router.post(`/approvals/:id/${verb}`, requireAdmin, async (req, res) => {
+    const id = intId(req.params.id);
+    const parsed = decision.safeParse(req.body ?? {});
+    if (!id || !parsed.success) {
+      res.status(400).json({ error: "Invalid request" });
+      return;
+    }
+    try {
+      const result = await decideApproval(id, req.user?.id ?? null, verb === "approve", parsed.data.reason);
+      // A superseded approval sends nothing (plan §5 rule 8, T13); say so plainly.
+      res.status(result.status === "superseded" ? 409 : 200).json(result);
+    } catch (err) {
+      fail(res, err, `Approval ${verb}`);
+    }
+  });
+}
+
+// ---------- kiosk controls ----------
+
+/** Return to service: releases the StackLens lock after a fresh validation (plan §5 rule 17). */
+router.post("/kiosks/:id/return-to-service", requireAdmin, async (req, res) => {
+  const id = intId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: "Invalid kiosk id" });
+    return;
+  }
+  try {
+    const r = await requestReturnToService(id, req.user?.id ?? null);
+    console.log(`🔓 [Recovery] Return to service for kiosk ${id} requested by ${req.user?.username ?? req.user?.id}`);
+    res.status(202).json(r);
+  } catch (err) {
+    fail(res, err, "Return to service");
+  }
+});
+
+router.post("/kiosks/:id/reset-breaker", requireAdmin, async (req, res) => {
+  const id = intId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: "Invalid kiosk id" });
+    return;
+  }
+  try {
+    const r = await pool.query(
+      `UPDATE kiosks SET breaker_open_at = NULL, breaker_reason = NULL WHERE id = $1 AND breaker_open_at IS NOT NULL RETURNING id`,
+      [id],
+    );
+    if (r.rowCount === 0) {
+      res.status(409).json({ error: "The circuit breaker isn't open" });
+      return;
+    }
+    console.log(`🔁 [Recovery] Circuit breaker reset for kiosk ${id} by ${req.user?.username ?? req.user?.id}`);
+    res.json({ ok: true });
+  } catch (err) {
+    fail(res, err, "Breaker reset");
+  }
+});
+
+const maintenance = z.object({ minutes: z.number().int().min(0).max(24 * 60) }).strict();
+
+/** Automatic recovery doesn't run on a kiosk in a maintenance window (plan §5 rule 1). */
+router.put("/kiosks/:id/maintenance", requireAdmin, async (req, res) => {
+  const id = intId(req.params.id);
+  const parsed = maintenance.safeParse(req.body ?? {});
+  if (!id || !parsed.success) {
+    res.status(400).json({ error: "Invalid request" });
+    return;
+  }
+  try {
+    const r = await pool.query(
+      `UPDATE kiosks SET maintenance_until = CASE WHEN $2 > 0 THEN NOW() + make_interval(mins => $2) END WHERE id = $1
+       RETURNING maintenance_until`,
+      [id, parsed.data.minutes],
+    );
+    if (r.rowCount === 0) {
+      res.status(404).json({ error: "Kiosk not found" });
+      return;
+    }
+    res.json({ maintenance_until: r.rows[0].maintenance_until });
+  } catch (err) {
+    fail(res, err, "Maintenance window");
+  }
+});
+
+// ---------- audit trail for one incident ----------
+
+export async function recoveryForIncident(incidentId: number) {
+  const executions = await pool.query(
+    `SELECT x.*, p.name AS playbook, p.action AS playbook_action, ua.username AS approved_by_name, ur.username AS requested_by_name,
+            row_to_json(a.*) AS approval
+       FROM recovery_executions x
+       LEFT JOIN playbooks p ON p.id = x.playbook_id
+       LEFT JOIN users ua ON ua.id = x.approved_by
+       LEFT JOIN users ur ON ur.id = x.requested_by_user
+       LEFT JOIN approvals a ON a.execution_id = x.id
+      WHERE x.incident_id = $1
+      ORDER BY x.id`,
+    [incidentId],
+  );
+  const ids = executions.rows.map((x) => x.id);
+  const steps = ids.length
+    ? await pool.query(
+        `SELECT id, execution_id, seq, action, params, status, nonce, issued_at, expires_at, sent_at, claimed_at, lock_request_id,
+                lock_acquired_at, lock_released_at, begin_checked_at, begin_result, in_flight_at, go_expires_at, payment_check,
+                precheck_result, result_deadline, result, result_received_at, late, output
+           FROM recovery_steps WHERE execution_id = ANY($1::int[]) ORDER BY id`,
+        [ids],
+      )
+    : { rows: [] as any[] };
+  return executions.rows.map((x) => ({ ...x, steps: steps.rows.filter((s) => s.execution_id === x.id) }));
+}
+
+export default router;

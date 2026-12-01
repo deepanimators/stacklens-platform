@@ -1,0 +1,376 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link, useRoute } from "wouter";
+import { CartesianGrid, Legend, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { ArrowLeft, Lock, Wrench } from "lucide-react";
+import AdaptiveLayout from "@/components/adaptive-layout";
+import { useToast } from "@/hooks/use-toast";
+import { authenticatedRequest, authManager } from "@/lib/auth";
+import { SeverityBadge, duration, reasonText } from "@/pages/incidents";
+
+// Device detail for one kiosk (kiosk self-healing POC, phases 2 and 3).
+
+interface KioskDetail {
+  kiosk: {
+    id: number;
+    kiosk_number: string;
+    kiosk_name: string | null;
+    status: string | null;
+    last_seen_at: string | null;
+    agent_version: string | null;
+    enrolled_at: string | null;
+    clock_offset_ms: number | null;
+    hardware: Record<string, any> | null;
+    store_number: string | null;
+    store_name: string | null;
+    profile: string | null;
+    interval_sec: number | null;
+    payment_state: string | null;
+    payment_state_at: string | null;
+    lock_state: string | null;
+    maintenance_until: string | null;
+    breaker_open_at: string | null;
+    breaker_reason: string | null;
+    last_validation: { ok: boolean; checks: Record<string, unknown> } | null;
+    last_validation_at: string | null;
+    command_active: boolean;
+  };
+  recoveries: Array<{
+    id: number;
+    kind: string;
+    incident_id: number | null;
+    status: string;
+    skip_reason: string | null;
+    created_at: string;
+    playbook: string | null;
+  }>;
+  telemetry: Array<{
+    observed_at: string;
+    delivery: "live" | "replayed";
+    cpu: number | null;
+    mem: number | null;
+    disk: number | null;
+    net_ok: boolean | null;
+    app_ready: boolean | null;
+    app_health_ms: number | null;
+    printer_state: string | null;
+    spooler_state: string | null;
+    extra: { print_jobs?: { count: number; oldest_age_sec: number } } | null;
+  }>;
+  incidents: Array<{
+    id: number;
+    type: string;
+    severity: string;
+    status: string;
+    title: string;
+    opened_at: string;
+    resolved_at: string | null;
+    occurred_offline: boolean;
+    parent_incident_id: number | null;
+  }>;
+  server_time: string;
+}
+
+// Payment state and lock as the agent last read them from the independent payment source (plan §3).
+const PAYMENT_LABEL: Record<string, string> = { idle: "Idle", in_progress: "Payment in progress", unreachable: "Unreachable" };
+const LOCK_LABEL: Record<string, string> = { none: "none", stacklens: "held by StackLens", other: "held by someone else", unknown: "can't be read" };
+
+const STATUS_STYLE: Record<string, string> = {
+  online: "bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300",
+  degraded: "bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300",
+  offline: "bg-red-100 text-red-800 dark:bg-red-900/40 dark:text-red-300",
+  unknown: "bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300",
+};
+
+const time = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+const VALIDATION_FRESH_MS = 60_000;
+
+/**
+ * Recovery controls (plan §3, §5 rules 1, 5 and 17): Return to service after a fresh validation,
+ * the circuit breaker, and a maintenance window that pauses automatic recovery.
+ */
+function RecoveryCard({ data }: { data: KioskDetail }) {
+  const k = data.kiosk;
+  const { toast } = useToast();
+  const queryClient = useQueryClient();
+  const user = authManager.getUser();
+  const isAdmin = user?.role === "admin" || user?.role === "super_admin";
+  const refresh = () => queryClient.invalidateQueries({ queryKey: ["/api/fleet/kiosks", k.id, "detail"] });
+  const act = useMutation({
+    mutationFn: ({ method, path, body }: { method: string; path: string; body?: Record<string, any>; done: string }) =>
+      authenticatedRequest(method, `/api/recovery/kiosks/${k.id}/${path}`, body ?? {}),
+    onSuccess: (_d, v) => {
+      toast({ title: v.done });
+      refresh();
+    },
+    onError: (e: Error) => toast({ title: "Not done", description: e.message, variant: "destructive" }),
+  });
+
+  const outOfService = k.lock_state === "stacklens" || k.lock_state === "unknown";
+  const validationAge = k.last_validation_at ? new Date(data.server_time).getTime() - new Date(k.last_validation_at).getTime() : Infinity;
+  const fresh = validationAge <= VALIDATION_FRESH_MS;
+  const canReturn = outOfService && k.last_validation?.ok === true && fresh && !k.command_active;
+  const inMaintenance = k.maintenance_until && new Date(k.maintenance_until).getTime() > new Date(data.server_time).getTime();
+  const failing = Object.entries(k.last_validation?.checks ?? {})
+    .filter(([, v]) => v === false || (typeof v === "string" && v !== "idle") || (typeof v === "object" && v && Object.values(v).includes(false)))
+    .map(([name]) => name.replace(/_/g, " "));
+
+  return (
+    <Card className={outOfService ? "border-red-300 dark:border-red-900" : undefined}>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2">
+          <Wrench className="h-5 w-5" /> Recovery
+        </CardTitle>
+        <CardDescription>Automatic actions on this kiosk and what's blocking them.</CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4 text-sm">
+        {outOfService && (
+          <div className="rounded-md border border-red-200 bg-red-50 p-3 dark:border-red-900 dark:bg-red-950/40">
+            <p className="flex items-center gap-1 font-medium">
+              <Lock className="h-4 w-4" /> Out of service: StackLens holds the maintenance lock{k.lock_state === "unknown" ? " (or can't confirm it's gone)" : ""}.
+            </p>
+            <p className="mt-1 text-muted-foreground">
+              New payments are refused until it's released. Only Return to service releases it, and only after a passing validation from the kiosk less than 60 s
+              old.
+            </p>
+            <p className="mt-2">
+              Latest validation:{" "}
+              {k.last_validation_at
+                ? `${k.last_validation?.ok ? "passing" : `failing (${failing.join(", ") || "see the kiosk"})`}, ${duration(k.last_validation_at, data.server_time)} ago`
+                : "none yet"}
+              {k.command_active ? " · an action is in progress" : ""}
+            </p>
+            {isAdmin && (
+              <Button
+                size="sm"
+                className="mt-2"
+                disabled={!canReturn || act.isPending}
+                onClick={() => act.mutate({ method: "POST", path: "return-to-service", done: "Return to service sent to the kiosk" })}
+              >
+                Return to service
+              </Button>
+            )}
+          </div>
+        )}
+
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div>
+            <p className="text-muted-foreground">Circuit breaker</p>
+            {k.breaker_open_at ? (
+              <>
+                <p className="font-medium text-red-700 dark:text-red-300">Open: automatic actions stopped</p>
+                <p className="text-xs text-muted-foreground">{k.breaker_reason}</p>
+                {isAdmin && (
+                  <Button size="sm" variant="outline" className="mt-1" disabled={act.isPending}
+                    onClick={() => act.mutate({ method: "POST", path: "reset-breaker", done: "Circuit breaker reset" })}>
+                    Reset
+                  </Button>
+                )}
+              </>
+            ) : (
+              <p className="font-medium">Closed</p>
+            )}
+          </div>
+          <div>
+            <p className="text-muted-foreground">Maintenance window</p>
+            <p className="font-medium">{inMaintenance ? `Until ${new Date(k.maintenance_until!).toLocaleTimeString()}: no automatic actions` : "None"}</p>
+            {isAdmin && (
+              <div className="mt-1 flex gap-2">
+                {inMaintenance ? (
+                  <Button size="sm" variant="outline" disabled={act.isPending}
+                    onClick={() => act.mutate({ method: "PUT", path: "maintenance", body: { minutes: 0 }, done: "Maintenance window ended" })}>
+                    End now
+                  </Button>
+                ) : (
+                  <Button size="sm" variant="outline" disabled={act.isPending}
+                    onClick={() => act.mutate({ method: "PUT", path: "maintenance", body: { minutes: 60 }, done: "Maintenance window set for 1 hour" })}>
+                    Start for 1 hour
+                  </Button>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {data.recoveries.length > 0 && (
+          <div>
+            <p className="mb-1 text-muted-foreground">Recent recovery decisions</p>
+            <ul className="divide-y">
+              {data.recoveries.slice(0, 8).map((r) => (
+                <li key={r.id} className="flex flex-wrap items-center gap-2 py-1.5">
+                  <Badge variant="outline">{r.status.replace(/_/g, " ")}</Badge>
+                  {r.incident_id ? (
+                    <Link href={`/incidents?id=${r.incident_id}`} className="hover:underline">
+                      {r.kind === "return_to_service" ? "Return to service" : r.playbook}
+                    </Link>
+                  ) : (
+                    <span>{r.kind === "return_to_service" ? "Return to service" : r.playbook}</span>
+                  )}
+                  {r.skip_reason && <span className="text-xs text-muted-foreground">{reasonText(r.skip_reason)}</span>}
+                  <span className="ml-auto text-xs text-muted-foreground">{new Date(r.created_at).toLocaleString()}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+export default function KioskDetailPage() {
+  const [, params] = useRoute<{ id: string }>("/fleet/:id");
+  const id = params ? Number(params.id) : NaN;
+
+  const { data, isLoading, error } = useQuery<KioskDetail>({
+    queryKey: ["/api/fleet/kiosks", id, "detail"],
+    queryFn: () => authenticatedRequest("GET", `/api/fleet/kiosks/${id}?minutes=60`),
+    enabled: Number.isInteger(id),
+    refetchInterval: 10_000,
+  });
+
+  const k = data?.kiosk;
+  const points = (data?.telemetry ?? [])
+    .filter((t) => t.delivery === "live")
+    .map((t) => ({
+      t: time(t.observed_at),
+      CPU: t.cpu === null ? null : Math.round(t.cpu),
+      Memory: t.mem === null ? null : Math.round(t.mem),
+      Disk: t.disk === null ? null : Math.round(t.disk),
+    }));
+  const latest = data?.telemetry.filter((t) => t.delivery === "live").at(-1);
+  const replayedCount = (data?.telemetry ?? []).filter((t) => t.delivery === "replayed").length;
+  const notReady = (data?.telemetry ?? []).filter((t) => t.delivery === "live" && t.app_ready === false).length;
+
+  return (
+    <AdaptiveLayout title={k ? `Kiosk ${k.kiosk_number}` : "Kiosk"} subtitle={k ? `Store ${k.store_number ?? "–"}` : undefined}>
+      <div className="container mx-auto space-y-6 p-6">
+        <Link href="/fleet" className="inline-flex items-center gap-1 text-sm text-muted-foreground hover:underline">
+          <ArrowLeft className="h-4 w-4" /> Fleet
+        </Link>
+
+        {isLoading ? (
+          <p className="text-sm text-muted-foreground">Loading…</p>
+        ) : error || !k ? (
+          <p className="text-sm text-destructive">Couldn't load this kiosk.</p>
+        ) : (
+          <>
+            <div className="grid gap-4 md:grid-cols-3 xl:grid-cols-5">
+              <Card>
+                <CardContent className="space-y-1 p-4">
+                  <p className="text-sm text-muted-foreground">Status</p>
+                  <Badge className={`${STATUS_STYLE[k.status ?? "unknown"]} border-0 capitalize`}>{k.status ?? "unknown"}</Badge>
+                  <p className="text-xs text-muted-foreground">
+                    Last live heartbeat {k.last_seen_at ? `${duration(k.last_seen_at, data!.server_time)} ago` : "never"}
+                  </p>
+                </CardContent>
+              </Card>
+              <Card>
+                <CardContent className="space-y-1 p-4">
+                  <p className="text-sm text-muted-foreground">Kiosk app</p>
+                  <p className="font-medium">
+                    {latest?.app_ready === null || latest?.app_ready === undefined ? "–" : latest.app_ready ? "Ready" : "Not ready"}
+                  </p>
+                  <p className="text-xs text-muted-foreground">
+                    {latest?.app_health_ms != null ? `health check ${latest.app_health_ms} ms` : ""}
+                    {notReady > 0 ? ` · not ready in ${notReady} checks this hour` : ""}
+                  </p>
+                </CardContent>
+              </Card>
+              <Card>
+                <CardContent className="space-y-1 p-4">
+                  <p className="text-sm text-muted-foreground">Printer</p>
+                  <p className="font-medium">{latest?.printer_state ?? "–"}</p>
+                  <p className="text-xs text-muted-foreground">
+                    spooler {latest?.spooler_state ?? "–"}
+                    {latest?.extra?.print_jobs
+                      ? ` · ${latest.extra.print_jobs.count} job(s) queued${latest.extra.print_jobs.count ? `, oldest ${latest.extra.print_jobs.oldest_age_sec} s` : ""}`
+                      : ""}
+                  </p>
+                </CardContent>
+              </Card>
+              <Card>
+                <CardContent className="space-y-1 p-4">
+                  <p className="text-sm text-muted-foreground">Payment source</p>
+                  <p className="font-medium">{PAYMENT_LABEL[k.payment_state ?? ""] ?? k.payment_state ?? "not configured"}</p>
+                  <p className="text-xs text-muted-foreground">
+                    {k.lock_state ? `maintenance lock: ${LOCK_LABEL[k.lock_state] ?? k.lock_state}` : ""}
+                    {k.payment_state_at ? ` · read ${duration(k.payment_state_at, data!.server_time)} ago` : ""}
+                  </p>
+                </CardContent>
+              </Card>
+              <Card>
+                <CardContent className="space-y-1 p-4">
+                  <p className="text-sm text-muted-foreground">Agent</p>
+                  <p className="font-mono text-sm">{k.agent_version ?? "–"}</p>
+                  <p className="text-xs text-muted-foreground">
+                    {k.hardware?.os ?? ""} {k.clock_offset_ms != null ? `· clock offset ${Math.round(k.clock_offset_ms / 1000)} s` : ""}
+                  </p>
+                </CardContent>
+              </Card>
+            </div>
+
+            <RecoveryCard data={data!} />
+
+            <Card>
+              <CardHeader>
+                <CardTitle>Last hour</CardTitle>
+                <CardDescription>
+                  Live checks every {k.interval_sec ?? 15} s.
+                  {replayedCount > 0 && ` ${replayedCount} replayed samples from an outage aren't plotted; they're kept for history.`}
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="h-72">
+                {points.length === 0 ? (
+                  <p className="text-sm text-muted-foreground">No live data in the last hour.</p>
+                ) : (
+                  <ResponsiveContainer width="100%" height="100%">
+                    <LineChart data={points} margin={{ left: -16, right: 8 }}>
+                      <CartesianGrid strokeDasharray="3 3" className="stroke-muted" />
+                      <XAxis dataKey="t" minTickGap={40} tick={{ fontSize: 12 }} />
+                      <YAxis domain={[0, 100]} unit="%" tick={{ fontSize: 12 }} />
+                      <Tooltip />
+                      <Legend />
+                      <Line type="monotone" dataKey="CPU" stroke="#2563eb" dot={false} strokeWidth={2} isAnimationActive={false} />
+                      <Line type="monotone" dataKey="Memory" stroke="#d97706" dot={false} strokeWidth={2} isAnimationActive={false} />
+                      <Line type="monotone" dataKey="Disk" stroke="#64748b" dot={false} strokeWidth={1.5} strokeDasharray="4 3" isAnimationActive={false} />
+                    </LineChart>
+                  </ResponsiveContainer>
+                )}
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader>
+                <CardTitle>Incidents</CardTitle>
+              </CardHeader>
+              <CardContent>
+                {data!.incidents.length === 0 ? (
+                  <p className="text-sm text-muted-foreground">No incidents.</p>
+                ) : (
+                  <ul className="divide-y text-sm">
+                    {data!.incidents.map((i) => (
+                      <li key={i.id} className="flex flex-wrap items-center gap-3 py-2">
+                        <SeverityBadge severity={i.severity} />
+                        <Link href={`/incidents?id=${i.parent_incident_id ?? i.id}`} className="min-w-0 flex-1 truncate hover:underline">
+                          {i.title}
+                        </Link>
+                        {i.occurred_offline && <Badge variant="outline">while offline</Badge>}
+                        <span className="text-muted-foreground">
+                          {new Date(i.opened_at).toLocaleString()} · {i.resolved_at ? `resolved after ${duration(i.opened_at, i.resolved_at)}` : "active"}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </CardContent>
+            </Card>
+          </>
+        )}
+      </div>
+    </AdaptiveLayout>
+  );
+}

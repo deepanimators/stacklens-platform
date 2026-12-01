@@ -7,6 +7,7 @@ import { desc, eq, sql, and, like, ilike, or, inArray, getTableColumns, lt } fro
 import { LogParser } from "../services/log-parser.js";
 import { logWatcher } from "../services/log-watcher.js";
 import { recordAnalyticsEvent } from "./analyticsRoutes.js";
+import { identityFromLogLine, logLineEventId, recordSourceEvent } from "../services/source-intake.js";
 import { aiService } from "../services/ai-service.js";
 import { MLService } from "../services/ml-service.js";
 import { AuthService } from "../services/auth-service.js";
@@ -540,143 +541,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   // ============= DIAGNOSTIC ENDPOINTS =============
 
-  // Diagnostic endpoint to check user database (temporary)
-  app.get("/api/debug/users", async (req, res) => {
-    try {
-      // Get query parameters for debugging
-      const { username, showPasswords } = req.query;
-
-      if (username) {
-        // Check specific user
-        const user = await storage.getUserByUsername(username as string);
-        if (!user) {
-          return res.json({
-            found: false,
-            message: `User '${username}' not found in database`,
-            username: username
-          });
-        }
-
-        const result = {
-          found: true,
-          user: {
-            id: user.id,
-            username: user.username,
-            email: user.email,
-            role: user.role,
-            firstName: user.firstName,
-            lastName: user.lastName,
-            isActive: user.isActive,
-            createdAt: user.createdAt,
-            updatedAt: user.updatedAt,
-            hasPassword: !!user.password,
-            passwordLength: user.password ? user.password.length : 0,
-            passwordStartsWith: user.password ? user.password.substring(0, 4) + '...' : 'None'
-          }
-        };
-
-        // Only show password details if requested (dangerous!)
-        if (showPasswords === 'true') {
-          result.user['passwordHash'] = user.password;
-        }
-
-        return res.json(result);
-      }
-
-      // List all users (summary)
-      const allUsers = await storage.getUsers();
-      const userSummary = allUsers.map(user => ({
-        username: user.username,
-        email: user.email,
-        role: user.role,
-        isActive: user.isActive,
-        hasPassword: !!user.password,
-        passwordLength: user.password ? user.password.length : 0
-      }));
-
-      res.json({
-        total: allUsers.length,
-        users: userSummary,
-        note: 'Use ?username=fadi.baaklini to check specific user'
-      });
-
-    } catch (error) {
-      console.error("Debug users error:", error);
-      res.status(500).json({
-        error: "Failed to debug users",
-        message: error instanceof Error ? error.message : 'Unknown error'
-      });
-    }
-  });
-
-  // Diagnostic endpoint to create/fix user (temporary - REMOVE IN PRODUCTION)
-  app.post("/api/debug/create-user", async (req, res) => {
-    try {
-      const { username, email, password, role = 'admin' } = req.body;
-
-      if (!username || !email || !password) {
-        return res.status(400).json({
-          error: 'Missing required fields',
-          required: ['username', 'email', 'password']
-        });
-      }
-
-      // Check if user already exists
-      const existing = await storage.getUserByUsername(username);
-      if (existing) {
-        return res.json({
-          exists: true,
-          message: `User '${username}' already exists`,
-          user: {
-            id: existing.id,
-            username: existing.username,
-            email: existing.email,
-            role: existing.role,
-            isActive: existing.isActive
-          }
-        });
-      }
-
-      // Use the auth service to create user properly (with password hashing)
-      const newUser = await authService.register({
-        username,
-        email,
-        password,
-        role
-      });
-
-      if (!newUser) {
-        return res.status(400).json({
-          error: 'Failed to create user',
-          message: 'User creation returned null'
-        });
-      }
-
-      res.json({
-        success: true,
-        message: `User '${username}' created successfully`,
-        user: {
-          id: newUser.id,
-          username: newUser.username,
-          email: newUser.email,
-          role: newUser.role,
-          isActive: newUser.isActive,
-          createdAt: newUser.createdAt
-        },
-        credentials: {
-          username: username,
-          password: password
-        }
-      });
-
-    } catch (error) {
-      console.error("Debug create user error:", error);
-      res.status(500).json({
-        error: "Failed to create user",
-        message: error instanceof Error ? error.message : 'Unknown error'
-      });
-    }
-  });
+  // /api/debug/users and /api/debug/create-user were removed: they answered without a login,
+  // exposed password hashes and created admin users (kiosk POC audit, plan §2).
 
   // ============= NOTIFICATIONS =============
 
@@ -2855,51 +2721,72 @@ export async function registerRoutes(app: Express): Promise<Server> {
   /**
    * POS Demo Support Routes
    */
+  // POS event API (old demo interface). Each saves through the durable intake before replying; a
+  // sender can pass event_id to retry safely, and storeNumber/kioskNumber to reach its kiosk.
+  const posIdentity = (body: any) => ({
+    event_id: body?.event_id,
+    storeNumber: body?.storeNumber,
+    kioskNumber: body?.kioskNumber,
+    timestamp: body?.timestamp || new Date().toISOString(),
+  });
+
   app.post("/api/info", async (req: any, res: any) => {
     const { message, source } = req.body;
     console.log(`ℹ️ [POS] Info: ${message} (Source: ${source})`);
-    recordAnalyticsEvent({
-      type: 'info',
-      message: message || 'POS Info Log',
-      source: source || 'POS Demo',
-      timestamp: new Date().toISOString(),
-      severity: 'info',
-      category: 'System',
-      component: 'POS'
-    });
-    res.json({ success: true });
+    try {
+      const result = await recordAnalyticsEvent({
+        ...posIdentity(req.body),
+        type: 'info',
+        message: message || 'POS Info Log',
+        source: source || 'POS Demo',
+        severity: 'info',
+        category: 'System',
+        component: 'POS'
+      } as any);
+      res.json({ success: true, event_id: result.event_id, duplicate: !!(result as any).duplicate });
+    } catch (err) {
+      res.status(500).json({ success: false, error: 'Failed to save event' });
+    }
   });
 
   app.post("/api/error", async (req: any, res: any) => {
     const { message, source, code } = req.body;
     console.log(`❌ [POS] Error: ${message} (Source: ${source}, Code: ${code})`);
-    recordAnalyticsEvent({
-      type: 'error',
-      message: message || 'POS Error Log',
-      source: source || 'POS Demo',
-      timestamp: new Date().toISOString(),
-      severity: 'warning',
-      errorCode: code || 'POS_ERR_001',
-      category: 'System',
-      component: 'POSProgress'
-    });
-    res.json({ success: true });
+    try {
+      const result = await recordAnalyticsEvent({
+        ...posIdentity(req.body),
+        type: 'error',
+        message: message || 'POS Error Log',
+        source: source || 'POS Demo',
+        severity: req.body?.severity || 'warning',
+        errorCode: code || 'POS_ERR_001',
+        category: 'System',
+        component: 'POSProgress'
+      } as any);
+      res.json({ success: true, event_id: result.event_id, duplicate: !!(result as any).duplicate });
+    } catch (err) {
+      return res.status(500).json({ success: false, error: 'Failed to save event' });
+    }
   });
 
   app.post("/api/checkout", async (req: any, res: any) => {
     const { items, total } = req.body;
     console.log(`🛒 [POS] Checkout: ${items?.length} items, Total: ${total}`);
-    recordAnalyticsEvent({
-      type: 'checkout',
-      message: `Checkout completed: ${items?.length || 0} items`,
-      source: 'POS Demo',
-      timestamp: new Date().toISOString(),
-      severity: 'info',
-      category: 'Business',
-      component: 'POS',
-      metadata: { items, total }
-    });
-    res.json({ success: true });
+    try {
+      const result = await recordAnalyticsEvent({
+        ...posIdentity(req.body),
+        type: 'checkout',
+        message: `Checkout completed: ${items?.length || 0} items`,
+        source: 'POS Demo',
+        severity: 'info',
+        category: 'Business',
+        component: 'POS',
+        metadata: { items, total }
+      } as any);
+      res.json({ success: true, event_id: result.event_id, duplicate: !!(result as any).duplicate });
+    } catch (err) {
+      res.status(500).json({ success: false, error: 'Failed to save event' });
+    }
   });
 
   /**
@@ -2946,16 +2833,19 @@ export async function registerRoutes(app: Express): Promise<Server> {
         else if (id.includes('warn') || id.includes('latency')) severity = 'warning';
 
         // 🎯 FIX: Inject a proper POS event format that the analytics engine recognizes
-        recordAnalyticsEvent({
+        // The kiosk app says which store and kiosk it is, so the event reaches that kiosk.
+        await recordAnalyticsEvent({
           type: 'error',
           message: simulatedMessage,
           source: 'System Simulation',
           timestamp: new Date().toISOString(),
-          severity: severity,
+          severity: response.data?.severity === 'fatal' ? 'critical' : severity,
           errorCode: id,
           category: 'System',
-          component: 'Backend API'
-        });
+          component: 'Backend API',
+          storeNumber: response.data?.storeNumber,
+          kioskNumber: response.data?.kioskNumber,
+        } as any, { sourceType: 'simulation' });
 
         // 🔔 Notify: create an immediate notification so the bell lights up
         try {
@@ -6507,6 +6397,19 @@ Format as JSON with the following structure:
         };
 
         const savedFile = await storage.createLogFile(fileData);
+
+        // Record the upload on the durable pipeline (plan §3). Uploaded files describe the past, so
+        // this is history only: it's mapped to the kiosk but never opens an incident.
+        await recordSourceEvent({
+          sourceType: "upload",
+          externalStore: storeNumber,
+          externalKiosk: kioskNumber,
+          type: "log_upload",
+          severity: "info",
+          message: `Log file uploaded: ${uploadedFile.originalname}`,
+          payload: { file_id: savedFile.id, original_name: uploadedFile.originalname, size: uploadedFile.size, uploaded_by: req.user.id },
+          historyOnly: true,
+        });
 
         // Check if analysis already exists to prevent duplicates
         const existingAnalysis = await storage.getAnalysisHistoryByFileId(
@@ -10881,7 +10784,7 @@ Format as JSON with the following structure:
 
 
   // Automation Service Status
-  app.get("/api/automation/status", (req, res) => {
+  app.get("/api/automation/status", requireAuth, (req, res) => {
     try {
       console.log("[DEBUG] Fetching automation statistics...");
       // Defensive check to ensure service exists
@@ -10955,7 +10858,7 @@ Format as JSON with the following structure:
   });
 
   // Log Watcher Status
-  app.get("/api/watcher/status", (req, res) => {
+  app.get("/api/watcher/status", requireAuth, (req, res) => {
     try {
       const status = logWatcher.getStatus();
       res.json({ success: true, data: status });
@@ -10968,13 +10871,30 @@ Format as JSON with the following structure:
   });
 
   // Start watching demo POS logs
-  app.post("/api/watcher/start", async (req, res) => {
+  app.post("/api/watcher/start", requireAuth, requireAdmin, async (req, res) => {
     try {
       if (!logWatcher) {
         throw new Error("Log watcher not initialized");
       }
       const { logFilePath: bodyPath } = req.body;
-      const logFilePath = bodyPath || process.env.POS_LOG_FILE_PATH || "logs/pos-application.log";
+      const requestedPath = bodyPath || process.env.POS_LOG_FILE_PATH || "logs/pos-application.log";
+      // Only files inside the configured log folders may be watched; the watcher's
+      // lines are streamed to clients, so an arbitrary path could expose server files.
+      const allowedRoots = [
+        path.resolve("./data"),
+        path.resolve("./logs"),
+        ...(process.env.POS_LOG_FILE_PATH ? [path.dirname(path.resolve(process.env.POS_LOG_FILE_PATH))] : []),
+      ];
+      const logFilePath = path.resolve(requestedPath);
+      const insideAllowedRoot = allowedRoots.some(
+        (root) => logFilePath === root || logFilePath.startsWith(root + path.sep)
+      );
+      if (!insideAllowedRoot) {
+        return res.status(400).json({
+          success: false,
+          error: "logFilePath must be inside the data or logs folder",
+        });
+      }
       console.log(`[DEBUG] Starting log watcher for path: ${logFilePath}`);
       await logWatcher.start([logFilePath]);
       res.json({ success: true, message: "Log watcher started", data: logWatcher.getStatus() });
@@ -10988,7 +10908,7 @@ Format as JSON with the following structure:
   });
 
   // Stop watching logs
-  app.post("/api/watcher/stop", (req, res) => {
+  app.post("/api/watcher/stop", requireAuth, requireAdmin, (req, res) => {
     try {
       logWatcher.stop();
       res.json({ success: true, message: "Log watcher stopped" });
@@ -11001,7 +10921,7 @@ Format as JSON with the following structure:
   });
 
   // Enable/disable automation
-  app.post("/api/automation/toggle", (req, res) => {
+  app.post("/api/automation/toggle", requireAuth, requireAdmin, (req, res) => {
     try {
       const { enabled } = req.body;
       if (typeof enabled !== "boolean") {
@@ -11040,8 +10960,19 @@ Format as JSON with the following structure:
           `[Demo POS Event] Error detected in order ${orderId}:`,
           error
         );
-        res.json({ success: true, message: "Event received" });
-        // You can add further processing here (e.g., save to database, trigger automation)
+        // Saved through the durable intake before replying (plan §3).
+        const result = await recordSourceEvent({
+          sourceType: "pos_api",
+          eventId: req.body?.event_id,
+          externalStore: storeNumber,
+          externalKiosk: kioskNumber,
+          type: "error",
+          severity: "error",
+          message: `Order ${orderId ?? "?"}: ${typeof error === "string" ? error : JSON.stringify(error ?? "")}`.slice(0, 500),
+          observedAt: timestamp,
+          payload: { orderId, error },
+        });
+        res.json({ success: true, message: "Event received", event_id: result.eventId, duplicate: result.duplicate });
       } else {
         res.status(400).json({ success: false, error: "Unknown event type" });
       }
@@ -11054,7 +10985,7 @@ Format as JSON with the following structure:
   });
 
   // Real-time monitoring stream (Server-Sent Events)
-  app.get("/api/monitoring/live", (req, res) => {
+  app.get("/api/monitoring/live", requireAuth, (req, res) => {
     // Set SSE headers
     res.setHeader("Content-Type", "text/event-stream");
     res.setHeader("Cache-Control", "no-cache");
@@ -11140,19 +11071,29 @@ Format as JSON with the following structure:
             `[LogWatcher] Detected error: ${error.errorType} - ${error.message}`
           );
 
-          // 📈 Analytics Integration: Record the error for KPI dashboard
-          recordAnalyticsEvent({
+          // 📈 Analytics Integration: Record the error for KPI dashboard. Store and kiosk come from
+          // the line itself ("store=… kiosk=…"); without them the event is listed as unmapped.
+          const lineText = String(error.fullText || error.message || "");
+          const lineIdentity = identityFromLogLine(lineText);
+          // The line's own time decides whether it's current or history, and the event id comes from
+          // file + line number + text, so lines read again after a restart are saved only once.
+          const lineTime = error.timestamp instanceof Date && !isNaN(error.timestamp.getTime()) ? error.timestamp : null;
+          await recordAnalyticsEvent({
+            event_id: logLineEventId(fileName, detectedError.lineNumber ?? error.lineNumber, lineText),
             type: 'error',
             message: error.message || 'Unknown log error',
-            timestamp: new Date(detectedError.timestamp || Date.now()).toISOString(),
+            timestamp: (lineTime ?? new Date(detectedError.timestamp || Date.now())).toISOString(),
             source: fileName,
             severity: error.severity || 'high',
             errorType: error.errorType || 'LogWatcherError',
+            storeNumber: lineIdentity.store ?? undefined,
+            kioskNumber: lineIdentity.kiosk ?? undefined,
             metadata: {
               file: fileName,
-              lineNumber: error.lineNumber
+              lineNumber: detectedError.lineNumber ?? error.lineNumber,
+              line: lineText.slice(0, 500),
             }
-          });
+          } as any, { sourceType: 'log_watcher' });
         } catch (err) {
           console.error("[LogWatcher] Failed to process error event:", err);
         }
