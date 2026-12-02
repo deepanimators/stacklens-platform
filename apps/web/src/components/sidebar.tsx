@@ -46,6 +46,7 @@ const navigation = [
   { name: "Fleet", href: "/fleet", icon: MonitorSmartphone },
   { name: "Incidents", href: "/incidents", icon: Siren },
   { name: "Playbooks", href: "/playbooks", icon: Wrench },
+  { name: "Kiosk Analytics", href: "/kiosk-analytics", icon: BarChart3 },
   { name: "Add Store & Kiosk", href: "/store-kiosk-management", icon: Shield },
   { name: "Reports", href: "/reports", icon: FileText },
   { name: "Settings", href: "/settings", icon: Settings },

@@ -473,6 +473,41 @@ const KIOSK_SCHEMA_STATEMENTS = [
       '["Validation keeps failing", "The lock state stays unknown"]',
       'POC runbook v1')
    ON CONFLICT (incident_type, version) DO NOTHING`,
+
+  // ---------- phase 4: hardening (plan §6 phase 4) ----------
+  // Device key rotation: a new key is provisional (revoked_at in the future) until the agent confirms it.
+  `ALTER TABLE device_credentials ADD COLUMN IF NOT EXISTS confirmed_at TIMESTAMPTZ`,
+  `UPDATE device_credentials SET confirmed_at = created_at WHERE confirmed_at IS NULL AND revoked_at IS NULL`,
+  `ALTER TABLE kiosks
+     ADD COLUMN IF NOT EXISTS rotate_key_requested BOOLEAN NOT NULL DEFAULT FALSE,
+     ADD COLUMN IF NOT EXISTS device_key_rotated_at TIMESTAMPTZ,
+     ADD COLUMN IF NOT EXISTS command_key_fp TEXT,
+     ADD COLUMN IF NOT EXISTS command_key_seen_at TIMESTAMPTZ`,
+
+  // ---------- phase 4: S5 per-device baselines (plan §6 phase 4) ----------
+  // Each kiosk's normal CPU and memory, from its own live samples; recomputed every 10 minutes.
+  `CREATE TABLE IF NOT EXISTS kiosk_baselines (
+     kiosk_id INTEGER NOT NULL REFERENCES kiosks(id) ON DELETE CASCADE, -- derived data: goes with the kiosk
+     metric TEXT NOT NULL,
+     mean DOUBLE PRECISION NOT NULL,
+     sd DOUBLE PRECISION NOT NULL,
+     n INTEGER NOT NULL,
+     first_at TIMESTAMPTZ,
+     last_at TIMESTAMPTZ,
+     warm BOOLEAN NOT NULL DEFAULT FALSE,
+     computed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+     PRIMARY KEY (kiosk_id, metric)
+   )`,
+  `INSERT INTO runbooks (incident_type, version, scenario, title, summary, confirm, next_check, who_acts, steps, escalate_when, approved_by)
+   VALUES ('resource_unusual', 1, 'S5', 'Resource use unusual for this kiosk',
+      'CPU or memory has stayed well above this kiosk''s own normal level, though below the fixed S5 limits.',
+      '["The kiosk''s baseline is warm (at least 24 h of data)", "The metric stayed above the unusual level for the configured duration"]',
+      'Check which process the agent names as the top user, and whether memory keeps climbing; nothing is done automatically.',
+      'operator',
+      '["The top process in the alert is the likely cause", "Memory that keeps climbing usually ends in an app crash: plan a restart in a quiet period", "A new app version can change the normal level; the baseline catches up within days"]',
+      '["The metric reaches the fixed S5 limits", "The kiosk app crashes or freezes"]',
+      'POC runbook v1')
+   ON CONFLICT (incident_type, version) DO NOTHING`,
 ];
 
 export async function ensureKioskSchema(): Promise<void> {

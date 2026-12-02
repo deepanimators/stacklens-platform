@@ -7,7 +7,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { BookOpen, FlaskConical, ShieldCheck, Wrench } from "lucide-react";
+import { BookOpen, FlaskConical, KeyRound, ShieldCheck, Wrench } from "lucide-react";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import AdaptiveLayout from "@/components/adaptive-layout";
 import { useToast } from "@/hooks/use-toast";
@@ -359,6 +359,74 @@ function Runbooks() {
   );
 }
 
+interface KeyStatus {
+  command_key: { fingerprint: string; handovers: number; from_env: boolean };
+  kiosks: Array<{ id: number; kiosk_number: string; store_number: string | null; command_key_seen_at: string | null; on_current_command_key: boolean }>;
+}
+
+/** The command signing key and which kiosks have switched to it (plan §6 phase 4, hardening). */
+function CommandKeyCard() {
+  const { toast } = useToast();
+  const queryClient = useQueryClient();
+  const [confirming, setConfirming] = useState(false);
+  const { data } = useQuery<KeyStatus>({
+    queryKey: ["/api/recovery/keys"],
+    queryFn: () => authenticatedRequest("GET", "/api/recovery/keys"),
+    refetchInterval: 15000,
+  });
+  const rotate = useMutation({
+    mutationFn: () => authenticatedRequest("POST", "/api/recovery/keys/rotate"),
+    onSuccess: (r: any) => {
+      toast({ title: "Signing key rotated", description: `${r.old_fp}… → ${r.new_fp}…. Kiosks switch at their next poll.` });
+      setConfirming(false);
+      queryClient.invalidateQueries({ queryKey: ["/api/recovery/keys"] });
+    },
+    onError: (e: Error) => toast({ title: "Not rotated", description: e.message, variant: "destructive" }),
+  });
+  if (!data) return null;
+  const behind = data.kiosks.filter((k) => !k.on_current_command_key);
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2">
+          <KeyRound className="h-5 w-5" /> Command signing key
+        </CardTitle>
+        <CardDescription>
+          Every recovery and diagnostics command is signed with this key. A rotation publishes a handover signed by the old key, so kiosks switch without
+          trusting anything else.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-3 text-sm">
+        <p>
+          Current key <span className="font-mono">{data.command_key.fingerprint}…</span> · {data.command_key.handovers} earlier rotation(s)
+        </p>
+        <p className={behind.length ? "text-amber-700 dark:text-amber-300" : "text-muted-foreground"}>
+          {behind.length === 0
+            ? `All ${data.kiosks.length} kiosk(s) use the current key.`
+            : `${behind.length} of ${data.kiosks.length} kiosk(s) haven't confirmed the current key yet: ${behind.map((k) => k.kiosk_number).join(", ")}.`}
+        </p>
+        {data.command_key.from_env ? (
+          <p className="text-muted-foreground">The key comes from STACKLENS_COMMAND_SIGNING_KEY; rotate it there.</p>
+        ) : confirming ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <span>Kiosks that are offline switch when they reconnect. Rotate now?</span>
+            <Button size="sm" disabled={rotate.isPending} onClick={() => rotate.mutate()}>
+              Rotate
+            </Button>
+            <Button size="sm" variant="ghost" onClick={() => setConfirming(false)}>
+              Cancel
+            </Button>
+          </div>
+        ) : (
+          <Button size="sm" variant="outline" onClick={() => setConfirming(true)}>
+            Rotate signing key
+          </Button>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
 export default function PlaybooksPage() {
   const user = authManager.getUser();
   const isAdmin = user?.role === "admin" || user?.role === "super_admin";
@@ -394,6 +462,7 @@ export default function PlaybooksPage() {
         )}
         <DryRunReport />
         <Runbooks />
+        {isAdmin && <CommandKeyCard />}
       </div>
     </AdaptiveLayout>
   );

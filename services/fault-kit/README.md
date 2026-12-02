@@ -35,3 +35,28 @@ node services/fault-kit/inject.mjs net-proxy --listen 4401 --target 127.0.0.1:40
 stacklens-agent enroll --server http://127.0.0.1:4401 --token slk_enr_…
 node services/fault-kit/inject.mjs s3 --seconds 120
 ```
+
+## The POC run and its report
+
+`run` injects the chosen scenarios in turn, one every `--gap` seconds, for `--rounds` rounds, and
+writes one JSON line per injection. Plan §7 asks for at least 10 of each scenario per kiosk.
+
+```bash
+node services/fault-kit/inject.mjs run --kiosk 1234-01 --store 1234 --scenarios s1,s2,s5 --rounds 10 --gap 300 \
+  --pidfile data/reference-kiosk-4002.pid --log poc-run.jsonl
+```
+
+With recovery in dry run nothing restarts a crashed app, so pass `--restart-cmd` (for example
+`"systemctl start kiosk-app"`) to start it again before the next injection. A failed injection is
+logged and the run carries on.
+
+`report.mjs` matches each injection with the first incident of the expected type on that kiosk
+(within `--window` seconds, default 300) and writes a Markdown report against the plan §8 exit
+criteria: detection time, the recovery funnel, the safety counters that must stay at 0, MTTR and
+early-warning precision. It reads a StackLens login token from `STACKLENS_TOKEN`.
+
+```bash
+node services/fault-kit/report.mjs --log poc-run.jsonl --server http://127.0.0.1:4001 --out poc-validation-report.md
+```
+
+It exits 2 when an exit criterion fails.

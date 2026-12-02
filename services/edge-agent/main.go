@@ -25,7 +25,7 @@ import (
 	"github.com/kardianos/service"
 )
 
-var version = "0.4.0"
+var version = "0.5.0"
 
 func defaultDataDir() string {
 	if runtime.GOOS == "windows" {
@@ -115,6 +115,7 @@ func enrol(dataDir, server, token string) error {
 		Server: server, KioskNumber: resp.KioskNumber, StoreNumber: resp.StoreNumber,
 		KeyID: resp.KeyID, DeviceKey: resp.DeviceKey, DeviceUID: uid,
 		CommandPublicKey: resp.CommandPublicKey,
+		KeyIssuedAt:      time.Now().UTC().Format(time.RFC3339),
 	}
 	if err := saveIdentity(dataDir, id); err != nil {
 		return fmt.Errorf("enrolled, but couldn't save the device key: %w", err)
@@ -247,6 +248,7 @@ func runService(dataDir string, maxItems int, action string) error {
 			"Restart":                "always", // systemd
 			"OnFailure":              "restart",
 			"OnFailureDelayDuration": "5s", // Windows
+			"KeepAlive":              true, // launchd
 		},
 	}
 	s, err := service.New(&program{dataDir: abs, maxItems: maxItems}, cfg)

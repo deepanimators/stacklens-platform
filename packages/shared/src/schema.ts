@@ -35,6 +35,7 @@ export {
   approvals,
   serviceReturns,
   runbooks,
+  kioskBaselines,
   aiTrainingData,
   aiAnalysisResults,
   errorEmbeddings,

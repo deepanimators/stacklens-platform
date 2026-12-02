@@ -1,6 +1,6 @@
 # Kiosk Self-Healing POC — Implementation Plan
 
-Draft v0.12 · 1 Dec 2026 · Covers BRD section 16, "POC 1 – Kiosk Self-Healing", and the immediate actions in BRD section 20 (reuse assessment, architecture, data model, agent technology, build order). The end-to-end flow with diagrams is in [kiosk-self-healing-solution.md](kiosk-self-healing-solution.md).
+Draft v0.13 · 1 Dec 2026 · Covers BRD section 16, "POC 1 – Kiosk Self-Healing", and the immediate actions in BRD section 20 (reuse assessment, architecture, data model, agent technology, build order). The end-to-end flow with diagrams is in [kiosk-self-healing-solution.md](kiosk-self-healing-solution.md).
 
 **What changed in v0.2:** this version takes in an external review of the POC (see §11). It adds a payment-in-progress guard, a re-check on the kiosk just before any action, durable and repeat-safe event intake, handling for store-wide outages, an alert-only first stage, and a rule that predictions are measured before they're allowed to trigger anything. Proposed decisions are listed in §9 (D1–D5).
 
@@ -19,6 +19,8 @@ Draft v0.12 · 1 Dec 2026 · Covers BRD section 16, "POC 1 – Kiosk Self-Healin
 - The lock is journalled before it's requested, so it survives an agent crash or a lost response, and is reconciled on startup. A kiosk returns to service only after a fresh validation.
 - Notifications go through an outbox with a stated delivery guarantee per channel, tested across both restart points.
 - The Stage B enable gate must be proven on the **customer's actual payment terminal or backend**, not only on the simulator.
+
+**What changed in v0.13:** the rest of phase 4 is built (status under §6 phase 4): S5 per-device baselines with top-process attribution and new early-warning signals, the early-warning and recovery reports with the §8 safety counters, the incident export, rate limits, device and command key rotation, agent resource caps with a watchdog, and the POC run and validation report scripts. The lock owner tag now uses the device UID, because a key-based tag would be orphaned by key rotation. What's left is the POC run on the three POC kiosks.
 
 **What changed in v0.12:** the remote-support part of phase 4 is built (status under §6 phase 4): read-only diagnostics, redaction on the kiosk and the server, runbooks, the incident brief, outcome capture and the dry-run evidence report. Testing found that app error lines left the kiosk unredacted since phase 1; the agent and the server now both redact them. Measurement, hardening and the POC run are still to do.
 
@@ -414,7 +416,9 @@ Phase 4 gives support teams what they need to resolve an incident without a site
 - For a printer fault, the brief gives store staff a specific check instead of suggesting a restart.
 - For a store-wide outage, the brief explains the shared cause and why kiosk recovery is held.
 
-**Status (1 Dec 2026): remote support and the brief are built; measurement, hardening and the POC run aren't.** What exists:
+**Status (1 Dec 2026): phase 4 is built. The POC run itself needs the three POC kiosks.**
+
+Remote support and the brief:
 - **Agent 0.4.0** (`services/edge-agent/diagnostics.go`):
   - the read-only `collect_diagnostics` command, with no lock and no `begin`; `"diagnostics": false` in `agent.json` refuses it;
   - redaction of card numbers, track data, emails, phone numbers, PINs, CVVs and secrets, applied to diagnostics and to every `app_error` line before it leaves the kiosk;
@@ -449,12 +453,56 @@ Tested end to end on a dev Mac with the real agent, the reference app, the mock 
 - the AI rewrite filter, with a canned model answer;
 - access control.
 
-The phase 2 and phase 3 suites still pass: 38, 45 and 86 of 86 checks. The phase 2 RCA check now checks the brief.
+Measurement, hardening and the POC run tooling (agent 0.5.0):
+- **S5 per-device baselines** (`services/incidents/baselines.ts`):
+  - the mean and standard deviation of each kiosk's CPU and memory over 7 days of its own live samples, recomputed every 10 minutes and used after a 24-hour warm-up;
+  - "unusual" means above the mean plus the larger of 3 standard deviations and 15 points;
+  - the alert-only `resource_unusual` incident (info) applies only below the fixed S5 levels, so it never duplicates `resource_high`;
+  - the early-warning signals `cpu_unusual`, `memory_unusual` and `memory_climbing` (a steady rise of at least 10 points an hour over 30 minutes, with the estimated time to the limit);
+  - top-process attribution: the agent reports the top three processes by CPU and by memory, and alerts and briefs name the top user.
+- **Reports** (`services/recovery/analytics.ts`), shown on a new **Kiosk analytics** page:
+  - the early-warning report against D5 (precision, lead time, verdict, coverage);
+  - recovery analytics: the funnel with safeguard blocks by reason, late and unknown results, manual interventions, MTTR by type, recurring issues;
+  - the §8 safety counters that must stay at 0;
+  - an incident history CSV export, redacted and guarded against spreadsheet formulas.
+- **Hardening:**
+  - per-kiosk and per-address rate limits on the agent API (`429` with `Retry-After`);
+  - device key rotation, where the old key keeps working until the agent confirms the new one; an unconfirmed new key expires after 24 hours;
+  - command signing key rotation through a chain of handovers, each signed by the previous key, with an admin view of kiosks not yet switched;
+  - the maintenance lock's owner tag now uses the device UID, so a key rotation can't orphan a lock;
+  - agent resource caps (64 MB soft memory limit, two CPUs) and a memory watchdog that exits for the service manager to restart it.
+- **POC run tooling:**
+  - `inject.mjs run` injects scenarios on a schedule and logs each injection;
+  - `report.mjs` matches injections with incidents and writes the validation report against §8.
+
+Tested end to end on the dev Mac (50 of 50 checks passed):
+- baselines, warm-up and the unusual incident with its brief;
+- the memory-climbing warning matched by the crash that followed;
+- the D5 verdict maths;
+- funnel and safety counters checked against the audit trail; recurring issues; the CSV export;
+- both key rotations, including expiry of an unconfirmed key and a command signed with the new key;
+- agent overhead: 23 MB resident and 1.2–1.4% CPU with checks every 5 s, within §8;
+- the watchdog exit;
+- rate limits;
+- a short POC run (S1 and S2), whose report found both detected within 60 s with all safety counters at 0.
+
+The Go unit tests cover redaction and the handover chain (forged, out of order, unknown key).
+
+The earlier suites still pass:
+- phase 4: 54 of 54;
+- phase 3: 86 of 86;
+- phase 2b: 45 of 45;
+- phase 2: T18b's Slack check failed while this was built, which uncovered a bug from the first half of phase 4.
+
+**The bug:** the notification sender held Slack and Jira "opened" alerts until the RCA suggestion was ready. The brief replaced the RCA, so every such alert waited the full 20 s.
+- **Fix:** they now wait for the incident's first brief, for at most 15 s.
+- **Alert contents:** PagerDuty's details now carry the brief's likely cause and next check.
+
+The phase 2 RCA check now checks the brief.
 
 Not done yet:
-- **Phase 4 measurement:** S5 per-device baselines, the early-warning report, recovery analytics and the incident history export.
-- **Hardening:** agent resource caps, key rotation and ingest rate limits.
-- **The POC run** and its validation report.
+- **The POC run itself:** three kiosks, at least 10 injections per scenario per kiosk, recovery live only if the Stage B gate passed, then the validation report. It needs the POC kiosks (Q2, Q3).
+- **Manual MTTR baseline (Q4):** without it, MTTR can't be compared with manual recovery.
 - **T27 with people:** the automated checks prove the brief's structure, citations and redaction. The comparison with operators (time to the right next step, diagnosis accuracy) needs real operators working the scenarios.
 - **The AI rewrite with a real provider:** tested only with a canned answer. The platform's Anthropic provider still names a retired model, so pick and test a provider before setting `STACKLENS_BRIEF_AI`.
 - **Knowledge-base suggestions:** the brief no longer runs the platform's knowledge-base suggestor, so kiosk incidents lose those suggestions. Adding them back as cited evidence for app errors is optional.

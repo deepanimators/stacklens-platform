@@ -4,7 +4,7 @@ import { CartesianGrid, Legend, Line, LineChart, ResponsiveContainer, Tooltip, X
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { ArrowLeft, Lock, RefreshCw, Stethoscope, Wrench } from "lucide-react";
+import { ArrowLeft, KeyRound, Lock, Radar, RefreshCw, Stethoscope, Wrench } from "lucide-react";
 import AdaptiveLayout from "@/components/adaptive-layout";
 import { useToast } from "@/hooks/use-toast";
 import { authenticatedRequest, authManager } from "@/lib/auth";
@@ -42,6 +42,8 @@ interface KioskDetail {
     last_validation_at: string | null;
     command_active: boolean;
   };
+  baselines?: Array<{ metric: "cpu" | "mem"; mean: number; sd: number; n: number; first_at: string | null; last_at: string | null; warm: boolean }>;
+  signals?: Array<{ signal_type: string; score: number | null; fired_at: string; outcome: string | null; lead_time_sec: number | null; matched_incident_id: number | null; details: Record<string, any> | null }>;
   recoveries: Array<{
     id: number;
     kind: string;
@@ -105,6 +107,81 @@ interface DiagnosticsRequest {
   requested_by: string | null;
   result_received_at: string | null;
   diagnostics?: Record<string, any> | null;
+}
+
+const SIGNAL_TEXT: Record<string, string> = {
+  cpu_warning: "CPU above warning level",
+  memory_warning: "Memory above warning level",
+  cpu_unusual: "CPU unusual for this kiosk",
+  memory_unusual: "Memory unusual for this kiosk",
+  memory_climbing: "Memory climbing steadily",
+};
+
+/** S5: this kiosk's normal CPU and memory, recent early warnings, and device key rotation. */
+function BaselineCard({ data, isAdmin }: { data: KioskDetail; isAdmin: boolean }) {
+  const { toast } = useToast();
+  const rotate = useMutation({
+    mutationFn: () => authenticatedRequest("POST", `/api/recovery/kiosks/${data.kiosk.id}/rotate-key`),
+    onSuccess: () => toast({ title: "Device key rotation requested", description: "The agent rotates at its next config check; its current key keeps working until then." }),
+    onError: (e: Error) => toast({ title: "Couldn't request rotation", description: e.message, variant: "destructive" }),
+  });
+  const b = data.baselines ?? [];
+  const signals = data.signals ?? [];
+  return (
+    <Card>
+      <CardHeader className="flex flex-row items-start justify-between gap-4 space-y-0">
+        <div>
+          <CardTitle className="flex items-center gap-2">
+            <Radar className="h-5 w-5" /> Normal levels and early warnings
+          </CardTitle>
+          <CardDescription>Learned from this kiosk's own live samples over 7 days; used once 24 hours of data exist. Early warnings are recorded, never acted on.</CardDescription>
+        </div>
+        {isAdmin && (
+          <Button size="sm" variant="outline" disabled={rotate.isPending} onClick={() => rotate.mutate()}>
+            <KeyRound className="mr-1 h-3.5 w-3.5" /> Rotate device key
+          </Button>
+        )}
+      </CardHeader>
+      <CardContent className="space-y-3 text-sm">
+        {b.length === 0 ? (
+          <p className="text-muted-foreground">No baseline yet.</p>
+        ) : (
+          <ul className="space-y-1">
+            {b.map((x) => (
+              <li key={x.metric}>
+                {x.metric === "cpu" ? "CPU" : "Memory"}: normally {Math.round(x.mean)}% (± {Math.round(x.sd)}) from {x.n} samples{" "}
+                {x.warm ? <Badge variant="secondary">in use</Badge> : <Badge variant="outline">warming up</Badge>}
+              </li>
+            ))}
+          </ul>
+        )}
+        {signals.length > 0 && (
+          <div>
+            <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">Recent early warnings</p>
+            <ul className="mt-1 space-y-0.5">
+              {signals.map((s, i) => (
+                <li key={i}>
+                  {new Date(s.fired_at).toLocaleString()} · {SIGNAL_TEXT[s.signal_type] ?? s.signal_type}
+                  {s.details?.pct_per_hour ? ` (+${s.details.pct_per_hour} points/hour, limit in ~${s.details.minutes_to_limit} min)` : ""}
+                  {s.details?.top_processes?.mem?.[0] && s.signal_type.startsWith("memory") ? ` · top: ${s.details.top_processes.mem[0].name}` : ""}
+                  {s.details?.top_processes?.cpu?.[0] && s.signal_type.startsWith("cpu") ? ` · top: ${s.details.top_processes.cpu[0].name}` : ""}
+                  <span className="text-muted-foreground">
+                    {" "}
+                    ·{" "}
+                    {s.outcome === "true_positive"
+                      ? `incident #${s.matched_incident_id} followed ${Math.round((s.lead_time_sec ?? 0) / 60)} min later`
+                      : s.outcome === "false_positive"
+                        ? "nothing followed"
+                        : "waiting"}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
 }
 
 /** Refresh diagnostics: read-only checks on the kiosk (plan §6 phase 4). */
@@ -285,6 +362,8 @@ function RecoveryCard({ data }: { data: KioskDetail }) {
 }
 
 export default function KioskDetailPage() {
+  const pageUser = authManager.getUser();
+  const isAdmin = pageUser?.role === "admin" || pageUser?.role === "super_admin";
   const [, params] = useRoute<{ id: string }>("/fleet/:id");
   const id = params ? Number(params.id) : NaN;
 
@@ -387,6 +466,8 @@ export default function KioskDetailPage() {
             <RecoveryCard data={data!} />
 
             <DiagnosticsCard kioskId={k.id} online={k.status === "online" || k.status === "degraded"} />
+
+            <BaselineCard data={data!} isAdmin={isAdmin} />
 
             <Card>
               <CardHeader>

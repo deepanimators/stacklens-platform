@@ -3,6 +3,9 @@ import { z } from "zod";
 import { pool } from "../database/db.js";
 import { RecoveryError, decideApproval, requestDiagnostics, requestReturnToService } from "../services/recovery/recovery-engine.js";
 import { dryRunReport } from "../services/recovery/dry-run-report.js";
+import { earlyWarningReport, incidentsCsv, recoveryAnalytics } from "../services/recovery/analytics.js";
+import { computeBaselines } from "../services/incidents/baselines.js";
+import { commandKeyHandovers, commandPublicKey, keyFingerprint, rotateCommandKey } from "../services/recovery/signing.js";
 
 /**
  * Recovery for operators (plan §6 phase 3): playbooks, approvals, Return to service, the circuit
@@ -272,6 +275,102 @@ router.get("/reports/dry-run", async (req, res) => {
     res.json(await dryRunReport(days));
   } catch (err) {
     fail(res, err, "Dry-run report");
+  }
+});
+
+// ---------- POC measurement (plan §6 phase 4, §8) ----------
+
+const reportDays = (v: unknown) => Math.min(Math.max(Number(v ?? 7) || 7, 1), 90);
+
+router.get("/reports/early-warning", async (req, res) => {
+  try {
+    res.json(await earlyWarningReport(reportDays(req.query.days)));
+  } catch (err) {
+    fail(res, err, "Early-warning report");
+  }
+});
+
+router.get("/reports/recovery", async (req, res) => {
+  try {
+    res.json(await recoveryAnalytics(reportDays(req.query.days)));
+  } catch (err) {
+    fail(res, err, "Recovery analytics");
+  }
+});
+
+/** Incident history export (CSV). Text fields are redacted and guarded against spreadsheet formulas. */
+router.get("/reports/incidents.csv", async (req, res) => {
+  const days = reportDays(req.query.days);
+  try {
+    const csv = await incidentsCsv(days);
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="stacklens-incidents-${days}d.csv"`);
+    res.send(csv);
+  } catch (err) {
+    fail(res, err, "Incident export");
+  }
+});
+
+/** Recompute the S5 baselines now (they also recompute every 10 minutes). */
+router.post("/baselines/refresh", requireAdmin, async (_req, res) => {
+  try {
+    res.json({ updated: await computeBaselines() });
+  } catch (err) {
+    fail(res, err, "Baseline refresh");
+  }
+});
+
+// ---------- key rotation (plan §6 phase 4, hardening) ----------
+
+/** The command signing key, and which kiosks have switched to it. */
+router.get("/keys", requireAdmin, async (_req, res) => {
+  try {
+    const fp = keyFingerprint(commandPublicKey());
+    const { rows } = await pool.query(
+      `SELECT k.id, k.kiosk_number, s.store_number, k.command_key_fp, k.command_key_seen_at, k.device_key_rotated_at, k.rotate_key_requested,
+              (SELECT MAX(created_at) FROM device_credentials dc WHERE dc.kiosk_id = k.id AND dc.confirmed_at IS NOT NULL) AS device_key_since
+         FROM kiosks k LEFT JOIN stores s ON s.id = k.store_id WHERE k.device_uid IS NOT NULL ORDER BY s.store_number, k.kiosk_number`,
+    );
+    res.json({
+      command_key: { fingerprint: fp, handovers: commandKeyHandovers().length, from_env: !!process.env.STACKLENS_COMMAND_SIGNING_KEY?.trim() },
+      kiosks: rows.map((r) => ({ ...r, on_current_command_key: r.command_key_fp === fp })),
+    });
+  } catch (err) {
+    fail(res, err, "Key status");
+  }
+});
+
+/** New command signing key. Agents switch through the handover signed by the old key. */
+router.post("/keys/rotate", requireAdmin, async (req, res) => {
+  try {
+    const r = rotateCommandKey();
+    console.log(`🔑 [Recovery] Command signing key rotated by ${req.user?.username ?? req.user?.id}: ${r.old_fp}… → ${r.new_fp}…`);
+    res.json(r);
+  } catch (err: any) {
+    if (err?.status) {
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
+    fail(res, err, "Key rotation");
+  }
+});
+
+/** Ask a kiosk's agent to rotate its device key at its next config check. */
+router.post("/kiosks/:id/rotate-key", requireAdmin, async (req, res) => {
+  const id = intId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: "Invalid kiosk id" });
+    return;
+  }
+  try {
+    const r = await pool.query(`UPDATE kiosks SET rotate_key_requested = TRUE WHERE id = $1 RETURNING id`, [id]);
+    if (r.rowCount === 0) {
+      res.status(404).json({ error: "Kiosk not found" });
+      return;
+    }
+    res.status(202).json({ ok: true });
+  } catch (err) {
+    fail(res, err, "Device key rotation request");
   }
 });
 

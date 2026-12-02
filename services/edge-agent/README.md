@@ -94,6 +94,9 @@ Locks are tagged `stacklens:<key id>`; a lock with another owner tag is never re
 
 Every interval (default 15 s, from the server profile): one heartbeat and one telemetry sample
 (CPU, memory, disk, server reachable, app ready and response time, print spooler and printer state).
+Each sample also names the top three processes by CPU and by memory (`extra.top_processes`), every
+tick while the kiosk is busy (CPU ≥ 50% or memory ≥ 60%) and every fourth tick otherwise, so a
+resource alert can name the likely culprit (S5).
 
 Each item carries `event_id` (UUIDv7), `boot_id` (new each time the agent starts), `seq` (rises
 across all items in that boot) and `observed_at`. Each request carries `sent_at`, so the server can
@@ -173,3 +176,22 @@ The agent runs a fixed set of checks and reports them as the command's result:
 
 The result is kept under 48 KB by dropping the oldest log lines. To refuse diagnostics on a kiosk,
 set `"diagnostics": false` in `agent.json`; the request is then reported as refused.
+
+## Keys, limits and restarts (phase 4 hardening)
+
+- **Command signing key rotation:** when an admin rotates the key (Playbooks page), the server
+  publishes a handover signed by the old key. The agent checks the signature against the key it
+  pinned and switches, following the chain if it missed several rotations. A handover the pinned key
+  didn't sign is ignored.
+- **Device key rotation:** after `STACKLENS_DEVICE_KEY_MAX_AGE_DAYS` (default 90) or when an admin
+  asks (kiosk page), the agent gets a new key, saves it next to the old one, and confirms it with the
+  new key. Only then does the server retire the old key. A new key that's never confirmed expires
+  after 24 hours, and the old one keeps working, so a crash or lost reply can't lock the kiosk out.
+  The maintenance lock's owner tag is the device UID, so rotation never orphans a lock.
+- **Rate limits:** the server limits each kiosk's requests (well above normal use) and answers
+  `429` with `Retry-After`; the agent keeps its items and sends them later.
+- **Resource caps:** a 64 MB soft memory limit and at most two CPUs for the Go runtime. If resident
+  memory stays above `STACKLENS_AGENT_MAX_RSS_MB` (default 200) for three checks a minute apart, the
+  agent exits with code 3 while no command is running, and the service manager starts it again
+  (systemd `Restart=always`, Windows service recovery, launchd `KeepAlive`).
+

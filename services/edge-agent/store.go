@@ -23,6 +23,11 @@ type Identity struct {
 	// CommandPublicKey is the server's Ed25519 key (base64), pinned at enrolment. Commands signed
 	// with any other key are rejected (plan §3).
 	CommandPublicKey string `json:"command_public_key,omitempty"`
+	// Device key rotation (keys.go): when the current key was issued, and the previous key while a
+	// rotation waits for confirmation.
+	KeyIssuedAt   string `json:"key_issued_at,omitempty"`
+	PrevKeyID     string `json:"prev_key_id,omitempty"`
+	PrevDeviceKey string `json:"prev_device_key,omitempty"`
 }
 
 // LocalConfig holds optional overrides set on the kiosk itself (agent.json in the data dir).

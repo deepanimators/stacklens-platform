@@ -582,6 +582,11 @@ export const kiosks = pgTable("kiosks", {
     screenState: text("screen_state"),
     screenStateAt: timestamp("screen_state_at", { withTimezone: true }),
     appVersionAt: timestamp("app_version_at", { withTimezone: true }),
+    // Phase 4 hardening: key rotation.
+    rotateKeyRequested: boolean("rotate_key_requested").notNull().default(false),
+    deviceKeyRotatedAt: timestamp("device_key_rotated_at", { withTimezone: true }),
+    commandKeyFp: text("command_key_fp"),
+    commandKeySeenAt: timestamp("command_key_seen_at", { withTimezone: true }),
 });
 
 export const monitoringProfiles = pgTable("monitoring_profiles", {
@@ -617,7 +622,8 @@ export const deviceCredentials = pgTable("device_credentials", {
     keyHash: text("key_hash").notNull(),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
     lastUsedAt: timestamp("last_used_at", { withTimezone: true }),
-    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }), // in the future = provisional (rotation)
+    confirmedAt: timestamp("confirmed_at", { withTimezone: true }),
 });
 
 export const telemetrySamples = pgTable("telemetry_samples", {
@@ -903,6 +909,21 @@ export const serviceReturns = pgTable("service_returns", {
     validatedAt: timestamp("validated_at", { withTimezone: true }),
     releasedAt: timestamp("released_at", { withTimezone: true }).notNull().defaultNow(),
 });
+
+// Phase 4: each kiosk's normal CPU and memory from its own live samples (S5 baselines).
+export const kioskBaselines = pgTable("kiosk_baselines", {
+    kioskId: integer("kiosk_id").notNull().references(() => kiosks.id, { onDelete: "cascade" }),
+    metric: text("metric").notNull(), // cpu | mem
+    mean: doublePrecision("mean").notNull(),
+    sd: doublePrecision("sd").notNull(),
+    n: integer("n").notNull(),
+    firstAt: timestamp("first_at", { withTimezone: true }),
+    lastAt: timestamp("last_at", { withTimezone: true }),
+    warm: boolean("warm").notNull().default(false),
+    computedAt: timestamp("computed_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => ({
+    pk: uniqueIndex("kiosk_baselines_pkey").on(t.kioskId, t.metric),
+}));
 
 // Phase 4: approved runbooks, versioned so an AI brief can cite the exact version it used.
 export const runbooks = pgTable("runbooks", {

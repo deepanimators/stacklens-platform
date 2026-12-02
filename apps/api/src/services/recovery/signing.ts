@@ -63,6 +63,69 @@ export interface CommandBody {
   nonce: string;
 }
 
+/** First 16 characters of a base64 public key: how agents and the UI name a key. */
+export const keyFingerprint = (raw: string) => raw.slice(0, 16);
+
+// ---------- rotation (plan §6 phase 4, hardening) ----------
+
+/**
+ * A signed handover: the old key signs the new public key, so an agent that pinned the old key can
+ * switch to the new one without trusting anything else. Handovers are kept as a chain, so an agent
+ * that missed several rotations can follow them in order.
+ */
+export interface KeyHandover {
+  payload: string; // base64 JSON: { v, kind, old_public_key, new_public_key, issued_at }
+  signature: string; // by the old key, over the payload bytes
+}
+
+function handoverFile(): string {
+  return keyFile().replace(/\.pem$/, "") + "-handovers.json";
+}
+
+let handovers: KeyHandover[] | null = null;
+
+export function commandKeyHandovers(): KeyHandover[] {
+  if (handovers) return handovers;
+  try {
+    handovers = JSON.parse(fs.readFileSync(handoverFile(), "utf8")) as KeyHandover[];
+  } catch {
+    handovers = [];
+  }
+  return handovers;
+}
+
+function writeAtomic(file: string, data: string) {
+  const tmp = `${file}.tmp`;
+  fs.writeFileSync(tmp, data, { mode: 0o600 });
+  fs.renameSync(tmp, file);
+}
+
+/**
+ * Generates a new signing key, keeps the old one as `<file>.prev.pem`, and appends a handover signed
+ * by the old key. Not available when the key comes from STACKLENS_COMMAND_SIGNING_KEY: rotate it there.
+ */
+export function rotateCommandKey(): { old_fp: string; new_fp: string } {
+  if (process.env.STACKLENS_COMMAND_SIGNING_KEY?.trim()) {
+    throw Object.assign(new Error("The signing key comes from STACKLENS_COMMAND_SIGNING_KEY; rotate it there"), { status: 409 });
+  }
+  const oldKey = loadKey();
+  const oldPub = commandPublicKey();
+  const { privateKey: next } = generateKeyPairSync("ed25519");
+  const spki = createPublicKey(next).export({ type: "spki", format: "der" });
+  const newPub = Buffer.from(spki.subarray(spki.length - 32)).toString("base64");
+  const body = { v: 1, kind: "command_key_handover", old_public_key: oldPub, new_public_key: newPub, issued_at: new Date().toISOString() };
+  const bytes = Buffer.from(JSON.stringify(body), "utf8");
+  const h: KeyHandover = { payload: bytes.toString("base64"), signature: sign(null, bytes, oldKey).toString("base64") };
+  const file = keyFile();
+  writeAtomic(`${file.replace(/\.pem$/, "")}.prev.pem`, String(oldKey.export({ type: "pkcs8", format: "pem" })));
+  writeAtomic(handoverFile(), JSON.stringify([...commandKeyHandovers(), h], null, 2));
+  writeAtomic(file, String(next.export({ type: "pkcs8", format: "pem" })));
+  privateKey = next;
+  publicKeyRaw = newPub;
+  handovers = null;
+  return { old_fp: keyFingerprint(oldPub), new_fp: keyFingerprint(newPub) };
+}
+
 /** Signs the exact payload bytes, so the agent never has to re-serialise JSON to verify. */
 export function signCommand(body: CommandBody): { payload: string; signature: string } {
   const bytes = Buffer.from(JSON.stringify(body), "utf8");

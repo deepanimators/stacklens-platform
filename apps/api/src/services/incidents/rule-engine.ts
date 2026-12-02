@@ -6,6 +6,8 @@ import {
   TELEMETRY_RULES,
   leadingRun,
   thresholdsFrom,
+  unusualLevel,
+  type Baselines,
   type Sample,
   type Thresholds,
 } from "./rules.js";
@@ -34,6 +36,7 @@ const MAX_JOB_ATTEMPTS = 5;
 interface KioskInfo extends KioskContext {
   thresholds: Thresholds;
   intervalMs: number;
+  baselines: Baselines;
 }
 
 async function kioskInfo(client: PoolClient, kioskId: number): Promise<KioskInfo | null> {
@@ -47,7 +50,11 @@ async function kioskInfo(client: PoolClient, kioskId: number): Promise<KioskInfo
   );
   const row = r.rows[0];
   if (!row) return null;
+  const b = await client.query(`SELECT metric, mean, sd, n, warm FROM kiosk_baselines WHERE kiosk_id = $1`, [kioskId]);
+  const baselines: Baselines = {};
+  for (const x of b.rows) baselines[x.metric as "cpu" | "mem"] = { mean: Number(x.mean), sd: Number(x.sd), n: Number(x.n), warm: !!x.warm };
   return {
+    baselines,
     kioskId: row.id,
     kioskNumber: row.kiosk_number,
     storeId: row.store_id,
@@ -79,8 +86,8 @@ async function evaluateLiveTelemetry(client: PoolClient, k: KioskInfo) {
   const latest = samples[0];
 
   for (const rule of TELEMETRY_RULES) {
-    const faultRun = leadingRun(samples, k.intervalMs, (s) => rule.check(s, t) === true);
-    const healthyRun = leadingRun(samples, k.intervalMs, (s) => rule.check(s, t) === false);
+    const faultRun = leadingRun(samples, k.intervalMs, (s) => rule.check(s, t, k.baselines) === true);
+    const healthyRun = leadingRun(samples, k.intervalMs, (s) => rule.check(s, t, k.baselines) === false);
     const active = await findActiveKioskIncident(client, k.kioskId, rule.type);
 
     if (faultRun >= rule.consecutive(t)) {
@@ -89,7 +96,10 @@ async function evaluateLiveTelemetry(client: PoolClient, k: KioskInfo) {
         ruleId: rule.ruleId,
         type: rule.type,
         severity: rule.severity,
-        details: { scenario: rule.scenario, consecutive_checks: faultRun, ...rule.evidence(latest) },
+        details: {
+          scenario: rule.scenario, consecutive_checks: faultRun, ...rule.evidence(latest),
+          ...(rule.type === "resource_unusual" ? { baselines: k.baselines } : {}),
+        },
         faultAt: latest.observed_at,
         alertDelaySec: t.alert_delay_sec,
       });
@@ -123,6 +133,69 @@ async function recordPredictionSignals(client: PoolClient, k: KioskInfo, samples
       [k.kioskId, sig.type, value, samples[0].observed_at, { level: sig.level, consecutive_checks: run }],
     );
   }
+
+  // Against the kiosk's own baseline (plan §6 phase 4): unusual for this kiosk, though maybe not high.
+  for (const field of ["cpu", "mem"] as const) {
+    const b = k.baselines[field];
+    if (!b?.warm) continue;
+    const level = unusualLevel(b, t);
+    const run = leadingRun(samples, k.intervalMs, (s) => typeof s[field] === "number" && (s[field] as number) >= level);
+    if (run < 3) continue;
+    await insertSignal(client, k.kioskId, field === "cpu" ? "cpu_unusual" : "memory_unusual", samples[0][field], samples[0].observed_at, {
+      level: Math.round(level * 10) / 10, mean: Math.round(b.mean * 10) / 10, sd: Math.round(b.sd * 10) / 10,
+      consecutive_checks: run, top_processes: samples[0].extra?.top_processes ?? null,
+    });
+  }
+
+  // Memory climbing steadily: the usual shape of a leak, well before it crashes the app.
+  const w = await client.query(
+    `SELECT EXTRACT(EPOCH FROM observed_at) AS x, mem AS y FROM telemetry_samples
+      WHERE kiosk_id = $1 AND delivery = 'live' AND mem IS NOT NULL AND observed_at > $2::timestamptz - make_interval(mins => $3)
+      ORDER BY observed_at`,
+    [k.kioskId, samples[0].observed_at, t.memory_climb_window_min],
+  );
+  const pts = w.rows.map((r) => ({ x: Number(r.x), y: Number(r.y) }));
+  const fit = linearFit(pts);
+  if (fit && pts.length >= 10 && fit.r2 >= 0.7) {
+    const perHour = fit.slope * 3600;
+    const span = (pts[pts.length - 1].x - pts[0].x) / 60;
+    const current = pts[pts.length - 1].y;
+    if (perHour >= t.memory_climb_pct_per_hour && span >= t.memory_climb_window_min / 3 && current < t.mem_pct) {
+      await insertSignal(client, k.kioskId, "memory_climbing", current, samples[0].observed_at, {
+        pct_per_hour: Math.round(perHour * 10) / 10, r2: Math.round(fit.r2 * 100) / 100, window_min: Math.round(span),
+        minutes_to_limit: Math.round(((t.mem_pct - current) / perHour) * 60), top_processes: samples[0].extra?.top_processes ?? null,
+      });
+    }
+  }
+}
+
+/** One signal per type per kiosk every 30 minutes (plan D5): recorded only, never acted on. */
+async function insertSignal(client: PoolClient, kioskId: number, type: string, score: unknown, at: Date, details: Record<string, unknown>) {
+  await client.query(
+    `INSERT INTO prediction_signals (kiosk_id, signal_type, score, fired_at, details)
+     SELECT $1, $2, $3, $4, $5
+      WHERE NOT EXISTS (SELECT 1 FROM prediction_signals
+                         WHERE kiosk_id = $1 AND signal_type = $2 AND fired_at > $4::timestamptz - INTERVAL '30 minutes')`,
+    [kioskId, type, score, at, details],
+  );
+}
+
+/** Least-squares line through the points; null if there's nothing to fit. */
+function linearFit(pts: Array<{ x: number; y: number }>): { slope: number; r2: number } | null {
+  const n = pts.length;
+  if (n < 2) return null;
+  const mx = pts.reduce((a, p) => a + p.x, 0) / n;
+  const my = pts.reduce((a, p) => a + p.y, 0) / n;
+  let sxx = 0, sxy = 0, syy = 0;
+  for (const p of pts) {
+    sxx += (p.x - mx) ** 2;
+    sxy += (p.x - mx) * (p.y - my);
+    syy += (p.y - my) ** 2;
+  }
+  if (sxx === 0) return null;
+  const slope = sxy / sxx;
+  const r2 = syy === 0 ? 0 : (sxy * sxy) / (sxx * syy);
+  return { slope, r2 };
 }
 
 // ---------- replayed telemetry ----------

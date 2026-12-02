@@ -25,6 +25,12 @@
  *                              Fault switches on the mock payment service (T6, T24)
  *   net-proxy --listen 4401 --target 127.0.0.1:4001 [--control 4499]
  *                              Run the TCP proxy the agent talks through, so s3 can cut it
+ *   run --kiosk NUMBER [--scenarios s1,s2,s5] [--rounds 10] [--gap 300] [--log poc-run.jsonl]
+ *       [--restart-cmd "systemctl start kiosk-app"] [--s2-seconds 90] [--s3-seconds 120]
+ *       [--s5-mb 1024] [--s5-rate 100]
+ *                              The POC run (plan §6 phase 4): inject each scenario in turn, one
+ *                              every --gap seconds, and log each injection as a JSON line for
+ *                              report.mjs. Printer scenarios need --printer and --run as above.
  *
  * Common options: --app http://127.0.0.1:4002  --payment http://127.0.0.1:4010
  *                 --pidfile data/reference-kiosk-4002.pid  --proxy-control http://127.0.0.1:4499
@@ -56,7 +62,10 @@ const PAYMENT = String(opts.payment || "http://127.0.0.1:4010").replace(/\/+$/, 
 const PROXY_CONTROL = String(opts["proxy-control"] || "http://127.0.0.1:4499").replace(/\/+$/, "");
 const OS = platform();
 
+let RUNNING = false; // inside `run`, a failed injection is logged and the run goes on
+
 function die(msg) {
+  if (RUNNING) throw new Error(msg);
   console.error(`✗ ${msg}`);
   process.exit(1);
 }
@@ -203,6 +212,62 @@ const COMMANDS = {
   },
 
   /** A TCP proxy the agent uses as its server address; s3 blocks it to simulate a network cut. */
+  async run() {
+    const kiosk = opts.kiosk ? String(opts.kiosk) : die("--kiosk is required (the kiosk number in StackLens)");
+    const scenarios = String(opts.scenarios || "s1,s2").split(",").map((x) => x.trim()).filter(Boolean);
+    const rounds = Number(opts.rounds || 10);
+    const gap = Number(opts.gap || 300);
+    const logFile = String(opts.log || "poc-run.jsonl");
+    const SCENARIO = { s1: "S1", s2: "S2", s3: "S3", s4a: "S4a", s4b: "S4b", s4c: "S4c", s5: "S5" };
+    for (const sc of scenarios) if (!SCENARIO[sc]) die(`unknown scenario ${sc}; use ${Object.keys(SCENARIO).join(", ")}`);
+    const { appendFileSync } = await import("node:fs");
+    const sleep = (s) => new Promise((r) => setTimeout(r, s * 1000));
+    const healthy = async () => {
+      try {
+        return (await fetch(`${APP}/health`, { signal: AbortSignal.timeout(3000) })).ok;
+      } catch {
+        return false;
+      }
+    };
+    console.log(`POC run: kiosk ${kiosk}, ${rounds} round(s) of ${scenarios.join(", ")}, one every ${gap}s, log ${logFile}`);
+    RUNNING = true;
+    for (let round = 1; round <= rounds; round++) {
+      for (const sc of scenarios) {
+        // Start from a working app: in dry run nothing restarts it, and an injection into a dead app proves nothing.
+        if (!(await healthy()) && opts["restart-cmd"]) {
+          spawnSync(String(opts["restart-cmd"]), { shell: true, stdio: "inherit" });
+          for (let i = 0; i < 30 && !(await healthy()); i++) await sleep(1);
+        }
+        const entry = { at: new Date().toISOString(), round, scenario: SCENARIO[sc], command: sc, kiosk, store: opts.store ? String(opts.store) : null };
+        try {
+          if (sc === "s2") opts.seconds = opts["s2-seconds"] || 90;
+          if (sc === "s3") opts.seconds = opts["s3-seconds"] || 120;
+          if (sc === "s5") {
+            opts.mem = true;
+            opts.mb = opts["s5-mb"] || 1024;
+            opts.rate = opts["s5-rate"] || 100; // MB per second; a slow rate exercises the memory-climbing warning
+          }
+          await COMMANDS[sc]();
+          entry.ok = true;
+        } catch (err) {
+          entry.ok = false;
+          entry.error = String(err.message || err);
+          console.error(`✗ ${sc}: ${entry.error}`);
+        }
+        appendFileSync(logFile, JSON.stringify(entry) + "\n");
+        await sleep(gap);
+        if (sc === "s5") {
+          opts.mem = false;
+          opts["mem-stop"] = true;
+          await COMMANDS.s5().catch(() => {});
+          opts["mem-stop"] = false;
+        }
+      }
+    }
+    RUNNING = false;
+    console.log(`✓ POC run finished; make the report with: node services/fault-kit/report.mjs --log ${logFile}`);
+  },
+
   async "net-proxy"() {
     const listen = Number(opts.listen || 4401);
     const [host, port] = String(opts.target || "127.0.0.1:4001").split(":");

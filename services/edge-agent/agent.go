@@ -53,6 +53,9 @@ type Agent struct {
 
 	rec recoveryState
 
+	// procs tracks per-process CPU time between samples for top-process attribution (S5).
+	procs procTracker
+
 	// lastFailure is when a send last failed. Items that already existed then belong to the backlog
 	// and go on the replay lane, so after a reconnect only the current tick is sent live (plan §3).
 	lastFailure time.Time
@@ -97,6 +100,8 @@ func (a *Agent) refreshConfig(ctx context.Context) {
 		}
 		next.AppHealthURL, next.AppLogPath = sc.AppHealthURL, sc.AppLogPath
 		next.WatchedProcesses, next.Printers = sc.WatchedProcesses, sc.Printers
+		a.adoptHandovers(sc.CommandKeyHandovers)
+		a.maybeRotateDeviceKey(ctx, sc.RotateDeviceKey, sc.DeviceKeyMaxAgeDays)
 	} else {
 		log.Printf("config: using last known settings (%v)", err)
 	}
@@ -172,6 +177,8 @@ func (a *Agent) triggerSend() {
 func (a *Agent) Run(ctx context.Context) {
 	log.Printf("agent %s starting: kiosk %s, store %s, server %s, boot %s",
 		version, a.id.KioskNumber, a.id.StoreNumber, a.id.Server, a.bootID)
+	applyResourceCaps()
+	go a.watchdog(ctx)
 	a.refreshConfig(ctx)
 	// Before anything else: report interrupted commands and any lock still held (plan §3).
 	a.reconcile(ctx)
@@ -185,7 +192,8 @@ func (a *Agent) Run(ctx context.Context) {
 
 	a.tick(ctx)
 	timer := time.NewTimer(a.config().Interval)
-	cfgTicker := time.NewTicker(configRefresh)
+	// STACKLENS_AGENT_CONFIG_SEC shortens the config check for tests; real kiosks use 5 minutes.
+	cfgTicker := time.NewTicker(time.Duration(envInt("STACKLENS_AGENT_CONFIG_SEC", int(configRefresh.Seconds()))) * time.Second)
 	defer cfgTicker.Stop()
 
 	for {
@@ -236,6 +244,9 @@ func (a *Agent) tick(ctx context.Context) {
 		if jobs, ok := printJobs(ctx, cfg.Printers[0]); ok {
 			t.Extra["print_jobs"] = a.trackJobs(jobs)
 		}
+	}
+	if top := a.procs.sample(ctx, t.CPU, t.Mem); top != nil {
+		t.Extra["top_processes"] = top
 	}
 	// What Return to service checks on the server: a passing validation < 60 s old.
 	t.Extra["validation"] = quickValidation(t, a.payment != nil)

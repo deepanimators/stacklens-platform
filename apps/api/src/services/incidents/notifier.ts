@@ -16,8 +16,11 @@ import { loadChannelConfig, type ChannelConfig } from "./routing.js";
 const CLAIM_BATCH = 20;
 const STALE_SENDING_SEC = 60;
 const MAX_ATTEMPTS = 10;
-/** Slack and Jira wait up to this long for the AI root-cause suggestion before sending without it. */
-const RCA_WAIT_SEC = 20;
+/**
+ * Slack and Jira wait up to this long for the incident's first brief (plan §6 phase 4) before
+ * sending without it. Briefs are built by rules, usually within seconds.
+ */
+const BRIEF_WAIT_SEC = 15;
 
 interface OutboxRow {
   id: number;
@@ -115,7 +118,8 @@ async function sendPagerDuty(cfg: NonNullable<ChannelConfig["pagerduty"]>, row: 
               details: inc.details,
               escalation: inc.details?.escalation ?? null,
               escalation_update: inc.details?.escalation_update ?? null,
-              ai_root_cause: inc.rca?.rootCause ?? null,
+              likely_cause: inc.brief?.likely_cause?.text ?? inc.rca?.rootCause ?? null,
+              next_check: inc.brief?.next_check?.text ?? null,
             },
           },
         };
@@ -205,11 +209,12 @@ async function claimDue(): Promise<OutboxRow[]> {
            AND ((ob.status IN ('pending', 'failed') AND ob.next_attempt_at <= NOW())
                 OR (ob.status = 'sending' AND ob.last_attempt_at < NOW() - make_interval(secs => $2)))
            AND NOT (ob.channel IN ('slack', 'jira') AND ob.notification_type = 'opened'
-                    AND i.rca_status IN ('pending', 'running') AND ob.created_at > NOW() - make_interval(secs => $3))
+                    AND i.brief IS NULL AND i.brief_status IN ('pending', 'running')
+                    AND ob.created_at > NOW() - make_interval(secs => $3))
          ORDER BY ob.id LIMIT $1
          FOR UPDATE OF ob SKIP LOCKED)
       RETURNING o.id, o.incident_id, o.channel, o.notification_type, o.attempts, o.ambiguous`,
-    [CLAIM_BATCH, STALE_SENDING_SEC, RCA_WAIT_SEC],
+    [CLAIM_BATCH, STALE_SENDING_SEC, BRIEF_WAIT_SEC],
   );
   return r.rows;
 }

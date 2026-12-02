@@ -72,7 +72,7 @@ router.get("/kiosks/:id", async (req, res) => {
       res.status(404).json({ error: "Kiosk not found" });
       return;
     }
-    const [telemetry, incidents, recoveries] = await Promise.all([
+    const [telemetry, incidents, recoveries, baselines, signals] = await Promise.all([
       pool.query(
         `SELECT observed_at, delivery, cpu, mem, disk, net_ok, app_ready, app_health_ms, printer_state, spooler_state, extra
            FROM telemetry_samples
@@ -92,8 +92,15 @@ router.get("/kiosks/:id", async (req, res) => {
           WHERE x.kiosk_id = $1 AND x.kind <> 'diagnostics' ORDER BY x.id DESC LIMIT 20`,
         [id],
       ),
+      pool.query(`SELECT metric, mean, sd, n, first_at, last_at, warm, computed_at FROM kiosk_baselines WHERE kiosk_id = $1`, [id]),
+      pool.query(
+        `SELECT signal_type, score, fired_at, outcome, lead_time_sec, matched_incident_id, details
+           FROM prediction_signals WHERE kiosk_id = $1 ORDER BY fired_at DESC LIMIT 10`,
+        [id],
+      ),
     ]);
     res.json({ kiosk: kiosk.rows[0], telemetry: telemetry.rows, incidents: incidents.rows, recoveries: recoveries.rows,
+               baselines: baselines.rows, signals: signals.rows,
                server_time: new Date().toISOString() });
   } catch (err) {
     console.error("❌ [Fleet] Kiosk detail failed:", err);

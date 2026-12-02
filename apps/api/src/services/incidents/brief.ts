@@ -106,6 +106,16 @@ async function gather(client: PoolClient, incidentId: number): Promise<Context |
   ((inc.details?.recent_lines as string[] | undefined) ?? []).slice(0, 3).forEach((line, n) => {
     add(`line${n}`, "signal", `Log line: ${line}`, n === 0 ? inc.last_fault_at : null);
   });
+  if (inc.details?.baselines && (inc.details.baselines.cpu || inc.details.baselines.mem)) {
+    const bl = inc.details.baselines;
+    const part = (m: "cpu" | "mem", label: string) =>
+      bl[m] ? `${label} normally ${pct(bl[m].mean)} (± ${pct(bl[m].sd)}), ${pct(inc.details[m])} when this opened` : "";
+    const top = inc.details.top_processes;
+    add("baseline", "signal",
+      [part("cpu", "CPU"), part("mem", "memory")].filter(Boolean).join("; ") +
+        (top?.cpu?.[0] || top?.mem?.[0] ? `; top users: ${[top.cpu?.[0] && `${top.cpu[0].name} (CPU ${top.cpu[0].cpu_pct}%)`, top.mem?.[0] && `${top.mem[0].name} (${Math.round(top.mem[0].mem_mb)} MB)`].filter(Boolean).join(", ")}` : ""),
+      inc.opened_at);
+  }
   if (inc.details?.escalation?.reason) add("escalation", "recovery", `Escalated: ${inc.details.escalation.reason}`, inc.details.escalation.at);
 
   // ---- the kiosk ----
@@ -135,6 +145,8 @@ async function gather(client: PoolClient, incidentId: number): Promise<Context |
         s.printer_state ? `printer ${s.printer_state}` : "",
         s.spooler_state ? `spooler ${s.spooler_state}` : "",
         typeof s.extra?.print_jobs?.count === "number" ? `${s.extra.print_jobs.count} print job(s) waiting` : "",
+        s.extra?.top_processes?.cpu?.[0] ? `top CPU ${s.extra.top_processes.cpu[0].name} ${s.extra.top_processes.cpu[0].cpu_pct}%` : "",
+        s.extra?.top_processes?.mem?.[0] ? `top memory ${s.extra.top_processes.mem[0].name} ${Math.round(s.extra.top_processes.mem[0].mem_mb)} MB` : "",
       ].filter(Boolean);
       add("sample", "signal", `Latest live health sample: ${parts.join(", ")}`, s.observed_at);
     }
@@ -343,6 +355,17 @@ function rulesBrief(ctx: Context): Omit<Brief, "version" | "source" | "generated
       likely = { ...claim("Print jobs are stuck while the spooler runs", ids.sample ?? ids.incident, ids.diagnostics), confidence: "medium" };
       alternatives.push(claim("The printer has a fault it doesn't report", ids.sample ?? ids.incident));
       break;
+    case "resource_unusual": {
+      const b = inc.details?.baselines ?? {};
+      const over = (["cpu", "mem"] as const).filter((m) => typeof inc.details?.[m] === "number" && b[m]?.mean !== undefined && inc.details[m] > b[m].mean);
+      const what = over.map((m) => `${m === "cpu" ? "CPU" : "memory"} ${pct(inc.details[m])} against a normal ${pct(b[m].mean)}`).join(", ");
+      const top = inc.details?.top_processes?.[over.includes("mem") ? "mem" : "cpu"]?.[0];
+      likely = {
+        ...claim(`Unusual for this kiosk: ${what || "resource use well above its normal level"}${top ? `; the top user is ${top.name}` : ""}`, ids.baseline ?? ids.incident, ids.sample),
+        confidence: top ? "medium" : "low",
+      };
+      break;
+    }
     case "resource_high":
       likely = { ...claim(`Resource use is high (CPU ${pct(cpu)}, memory ${pct(mem)}, disk ${pct(diag?.system?.disk ?? s.disk)})`, resourceId ?? ids.incident), confidence: "medium" };
       break;

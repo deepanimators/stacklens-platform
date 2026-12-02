@@ -24,6 +24,29 @@ export interface Thresholds {
   /** Early-warning levels (recorded only, never acted on; plan D5). */
   signal_cpu_pct: number;
   signal_mem_pct: number;
+  /** Per-device baselines (S5, plan §6 phase 4): days of live samples, and the warm-up before use. */
+  baseline_days: number;
+  baseline_warmup_hours: number;
+  /** "Unusual" = above mean + max(sigma × standard deviation, min_delta percentage points). */
+  baseline_sigma: number;
+  baseline_min_delta: number;
+  /** Early warning: memory rising at least this many points per hour over the window. */
+  memory_climb_pct_per_hour: number;
+  memory_climb_window_min: number;
+}
+
+/** One metric's normal level on one kiosk, from its own live samples. */
+export interface Baseline {
+  mean: number;
+  sd: number;
+  n: number;
+  warm: boolean;
+}
+export type Baselines = Partial<Record<"cpu" | "mem", Baseline>>;
+
+/** The level above which a metric is unusual for this kiosk. */
+export function unusualLevel(b: Baseline, t: Thresholds): number {
+  return b.mean + Math.max(t.baseline_sigma * b.sd, t.baseline_min_delta);
 }
 
 export const DEFAULT_THRESHOLDS: Thresholds = {
@@ -37,6 +60,12 @@ export const DEFAULT_THRESHOLDS: Thresholds = {
   stuck_job_sec: 180,
   signal_cpu_pct: 80,
   signal_mem_pct: 80,
+  baseline_days: 7,
+  baseline_warmup_hours: 24,
+  baseline_sigma: 3,
+  baseline_min_delta: 15,
+  memory_climb_pct_per_hour: 10,
+  memory_climb_window_min: 30,
 };
 
 export function thresholdsFrom(raw: unknown): Thresholds {
@@ -74,7 +103,7 @@ export interface TelemetryRule {
   groupable: boolean;
   consecutive(t: Thresholds): number;
   /** true = fault, false = healthy, null = this sample can't tell. */
-  check(s: Sample, t: Thresholds): boolean | null;
+  check(s: Sample, t: Thresholds, b?: Baselines): boolean | null;
   evidence(s: Sample): Record<string, unknown>;
 }
 
@@ -170,6 +199,24 @@ export const TELEMETRY_RULES: TelemetryRule[] = [
     check: (s, t) => {
       if (s.cpu === null && s.mem === null) return null;
       return (s.cpu ?? 0) >= t.cpu_pct || (s.mem ?? 0) >= t.mem_pct;
+    },
+    evidence: (s) => ({ cpu: s.cpu, mem: s.mem, top_processes: s.extra?.top_processes ?? null }),
+  },
+  {
+    // S5 against the kiosk's own baseline (plan §6 phase 4). Alert only, and only once the baseline
+    // is warm. Above the fixed S5 levels, resource_high takes over, so the two never both fire.
+    ruleId: "S5.resource_unusual",
+    type: "resource_unusual",
+    scenario: "S5",
+    label: "CPU or memory unusual for this kiosk",
+    severity: "info",
+    groupable: false,
+    consecutive: (t) => t.resource_consecutive,
+    check: (s, t, b) => {
+      const metrics = (["cpu", "mem"] as const).filter((m) => b?.[m]?.warm && typeof s[m] === "number");
+      if (metrics.length === 0) return null;
+      if ((s.cpu ?? 0) >= t.cpu_pct || (s.mem ?? 0) >= t.mem_pct) return null;
+      return metrics.some((m) => (s[m] as number) >= unusualLevel(b![m]!, t));
     },
     evidence: (s) => ({ cpu: s.cpu, mem: s.mem, top_processes: s.extra?.top_processes ?? null }),
   },

@@ -131,6 +131,7 @@ func (a *Agent) commandLoop(ctx context.Context) {
 			continue
 		}
 		backoff = 2 * time.Second
+		a.adoptHandovers(resp.CommandKeyHandovers)
 		if st, err := time.Parse(time.RFC3339Nano, resp.ServerTime); err == nil {
 			a.rec.mu.Lock()
 			a.rec.skew = time.Until(st)
@@ -178,10 +179,11 @@ func (a *Agent) executor(ctx context.Context, queue <-chan SignedCommand) {
 
 // verify checks signature, device, id, expiry and the compiled-in action set (plan §3, T8).
 func (a *Agent) verify(sc SignedCommand) (*Command, string) {
-	if a.id.CommandPublicKey == "" {
+	pinned := commandKey(a.id)
+	if pinned == "" {
 		return nil, "no_pinned_key"
 	}
-	pub, err := base64.StdEncoding.DecodeString(a.id.CommandPublicKey)
+	pub, err := base64.StdEncoding.DecodeString(pinned)
 	if err != nil || len(pub) != ed25519.PublicKeySize {
 		return nil, "bad_pinned_key"
 	}
@@ -769,15 +771,18 @@ func quickValidation(t Telemetry, paymentConfigured bool) map[string]any {
 // ensureCommandKey pins the server's command key if this agent was enrolled before signing existed
 // (trust on first use, logged). Agents enrolled since get the key at enrolment.
 func (a *Agent) ensureCommandKey(ctx context.Context) {
-	if a.id.CommandPublicKey != "" {
+	if commandKey(a.id) != "" {
 		return
 	}
 	sc, err := a.client.Config(ctx)
 	if err != nil || sc.CommandPublicKey == "" {
 		return
 	}
+	idMu.Lock()
 	a.id.CommandPublicKey = sc.CommandPublicKey
-	if err := saveIdentity(a.dataDir, a.id); err != nil {
+	err = saveIdentity(a.dataDir, a.id)
+	idMu.Unlock()
+	if err != nil {
 		log.Printf("command key: %v", err)
 		return
 	}

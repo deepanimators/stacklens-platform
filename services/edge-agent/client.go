@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -45,8 +46,13 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "stacklens-agent/"+version)
 	req.Header.Set("X-Agent-Version", version)
-	if c.id != nil && c.id.KeyID != "" {
-		req.Header.Set("Authorization", "Device "+c.id.KeyID+"."+c.id.DeviceKey)
+	if c.id != nil {
+		idMu.RLock()
+		keyID, secret := c.id.KeyID, c.id.DeviceKey
+		idMu.RUnlock()
+		if keyID != "" {
+			req.Header.Set("Authorization", "Device "+keyID+"."+secret)
+		}
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
@@ -99,11 +105,16 @@ type ServerConfig struct {
 	AppLogPath       string         `json:"app_log_path"`
 	CommandPublicKey string         `json:"command_public_key"`
 	ServerTime       string         `json:"server_time"`
+	// Hardening (plan §6 phase 4): key rotation.
+	CommandKeyHandovers []KeyHandover `json:"command_key_handovers"`
+	RotateDeviceKey     bool          `json:"rotate_device_key"`
+	DeviceKeyMaxAgeDays int           `json:"device_key_max_age_days"`
 }
 
 func (c *Client) Config(ctx context.Context) (*ServerConfig, error) {
 	var out ServerConfig
-	err := c.do(ctx, http.MethodGet, "/api/agent/config", nil, &out)
+	// Tell the server which command key is pinned, so it can show kiosks that haven't switched.
+	err := c.do(ctx, http.MethodGet, "/api/agent/config?command_key="+url.QueryEscape(keyFingerprint(commandKey(c.id))), nil, &out)
 	return &out, err
 }
 
@@ -147,6 +158,8 @@ type SignedCommand struct {
 type commandsResponse struct {
 	Commands   []SignedCommand `json:"commands"`
 	ServerTime string          `json:"server_time"`
+	// Handovers come with every poll, so the key switch happens before a new-key command is verified.
+	CommandKeyHandovers []KeyHandover `json:"command_key_handovers"`
 }
 
 // Commands long-polls for commands. The server answers when one is ready or after `wait`.

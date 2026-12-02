@@ -67,7 +67,9 @@ func newPaymentAdapter(cfg PaymentConfig) (PaymentAdapter, error) {
 }
 
 // ownerTag identifies locks taken by this agent; store staff use other tags.
-func ownerTag(id *Identity) string { return "stacklens:" + id.KeyID }
+// ownerTag names StackLens's maintenance lock at the payment source. It uses the device UID, not the
+// device key, so a key rotation never orphans a lock (plan §6 phase 4).
+func ownerTag(id *Identity) string { return "stacklens:" + id.DeviceUID }
 
 // ---------- mock payment service (services/mock-payment) ----------
 

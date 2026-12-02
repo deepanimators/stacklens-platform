@@ -98,7 +98,7 @@ export async function authenticateDevice(header: string | undefined): Promise<De
   const { rows } = await pool.query(
     `SELECT dc.id, dc.kiosk_id, dc.key_hash
        FROM device_credentials dc
-      WHERE dc.key_id = $1 AND dc.revoked_at IS NULL`,
+      WHERE dc.key_id = $1 AND (dc.revoked_at IS NULL OR dc.revoked_at > NOW())`,
     [keyId],
   );
   if (rows.length === 0) return null;
@@ -109,6 +109,60 @@ export async function authenticateDevice(header: string | undefined): Promise<De
   // Best effort; not part of any intake transaction.
   pool.query(`UPDATE device_credentials SET last_used_at = NOW() WHERE id = $1`, [rows[0].id]).catch(() => {});
   return { kioskId: rows[0].kiosk_id, credentialId: rows[0].id };
+}
+
+// ---------- device key rotation (plan §6 phase 4, hardening) ----------
+
+/** A new key the agent hasn't confirmed stops working after this long; the old key keeps working. */
+export const PROVISIONAL_KEY_HOURS = 24;
+
+/**
+ * Step 1: a new key for this kiosk, valid only provisionally. The current key keeps working, so a
+ * kiosk that loses the answer (crash, network drop) can't lock itself out; it just rotates again.
+ */
+export async function rotateDeviceKey(kioskId: number): Promise<{ key_id: string; device_key: string }> {
+  const pending = await pool.query(
+    `SELECT COUNT(*)::int AS n FROM device_credentials
+      WHERE kiosk_id = $1 AND confirmed_at IS NULL AND revoked_at > NOW() AND created_at > NOW() - INTERVAL '1 hour'`,
+    [kioskId],
+  );
+  if (pending.rows[0].n >= 3) throw new EnrolmentError(429, "Too many unconfirmed key rotations; try again later");
+  const key = newDeviceKey();
+  await pool.query(
+    `INSERT INTO device_credentials (kiosk_id, key_id, key_hash, revoked_at)
+     VALUES ($1, $2, $3, NOW() + make_interval(hours => $4))`,
+    [kioskId, key.keyId, sha256(key.secret), PROVISIONAL_KEY_HOURS],
+  );
+  return { key_id: key.keyId, device_key: key.secret };
+}
+
+/** Step 2, called with the new key: it becomes permanent and every other key of the kiosk stops working. */
+export async function confirmDeviceKey(kioskId: number, credentialId: number): Promise<boolean> {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const r = await client.query(
+      `UPDATE device_credentials SET revoked_at = NULL, confirmed_at = NOW()
+        WHERE id = $1 AND kiosk_id = $2 AND confirmed_at IS NULL RETURNING id`,
+      [credentialId, kioskId],
+    );
+    if (r.rowCount !== 1) {
+      await client.query("ROLLBACK");
+      return false;
+    }
+    await client.query(
+      `UPDATE device_credentials SET revoked_at = NOW() WHERE kiosk_id = $1 AND id <> $2 AND (revoked_at IS NULL OR revoked_at > NOW())`,
+      [kioskId, credentialId],
+    );
+    await client.query(`UPDATE kiosks SET rotate_key_requested = FALSE, device_key_rotated_at = NOW() WHERE id = $1`, [kioskId]);
+    await client.query("COMMIT");
+    return true;
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 // ---------- enrolment ----------
@@ -160,7 +214,7 @@ export async function enrolDevice(input: z.infer<typeof enrolRequest>) {
         [kioskId, input.device_uid, token.kiosk_name, input.agent_version ?? null, hardware, input.os ?? null, token.monitoring_profile_id],
       );
       // A re-enrolled kiosk gets a new key; old keys stop working.
-      await client.query(`UPDATE device_credentials SET revoked_at = NOW() WHERE kiosk_id = $1 AND revoked_at IS NULL`, [kioskId]);
+      await client.query(`UPDATE device_credentials SET revoked_at = NOW() WHERE kiosk_id = $1 AND (revoked_at IS NULL OR revoked_at > NOW())`, [kioskId]);
     } else {
       const created = await client.query(
         `INSERT INTO kiosks (kiosk_number, store_id, kiosk_name, os_version, device_uid, agent_version, hardware,
@@ -176,7 +230,7 @@ export async function enrolDevice(input: z.infer<typeof enrolRequest>) {
 
     const key = newDeviceKey();
     await client.query(
-      `INSERT INTO device_credentials (kiosk_id, key_id, key_hash) VALUES ($1, $2, $3)`,
+      `INSERT INTO device_credentials (kiosk_id, key_id, key_hash, confirmed_at) VALUES ($1, $2, $3, NOW())`,
       [kioskId, key.keyId, sha256(key.secret)],
     );
     await client.query(`UPDATE enrolment_tokens SET used_at = NOW(), kiosk_id = $2 WHERE id = $1`, [token.id, kioskId]);
