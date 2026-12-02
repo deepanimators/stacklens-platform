@@ -1,10 +1,11 @@
+import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useRoute } from "wouter";
 import { CartesianGrid, Legend, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { ArrowLeft, KeyRound, Lock, Radar, RefreshCw, Stethoscope, Wrench } from "lucide-react";
+import { Activity, ArrowLeft, KeyRound, Lock, Radar, RefreshCw, Stethoscope, Wrench } from "lucide-react";
 import AdaptiveLayout from "@/components/adaptive-layout";
 import { useToast } from "@/hooks/use-toast";
 import { authenticatedRequest, authManager } from "@/lib/auth";
@@ -107,6 +108,162 @@ interface DiagnosticsRequest {
   requested_by: string | null;
   result_received_at: string | null;
   diagnostics?: Record<string, any> | null;
+}
+
+interface HeartbeatFeed {
+  interval_sec: number;
+  status: string | null;
+  last_seen_at: string | null;
+  server_time: string;
+  items: Array<{
+    kind: "heartbeat" | "sample";
+    observed_at: string;
+    received_at: string;
+    delivery: "live" | "replayed";
+    seq: number | null;
+    boot_id: string | null;
+    cpu: number | null;
+    mem: number | null;
+    app_ready: boolean | null;
+    printer_state: string | null;
+  }>;
+}
+
+type FeedRow =
+  | { type: "item"; item: HeartbeatFeed["items"][number] }
+  | { type: "gap"; seconds: number }
+  | { type: "restart" };
+
+/** Live feed of heartbeats and health samples, refreshed every 3 s, with gaps and agent restarts marked. */
+function HeartbeatCard({ kioskId }: { kioskId: number }) {
+  const [paused, setPaused] = useState(false);
+  const { data } = useQuery<HeartbeatFeed>({
+    queryKey: ["/api/fleet/kiosks", kioskId, "heartbeats"],
+    queryFn: () => authenticatedRequest("GET", `/api/fleet/kiosks/${kioskId}/heartbeats?limit=60`),
+    refetchInterval: paused ? false : 3000,
+  });
+  const rows: FeedRow[] = [];
+  if (data) {
+    const intervalMs = data.interval_sec * 1000;
+    let prevBeat: HeartbeatFeed["items"][number] | null = null;
+    for (const item of data.items) {
+      if (item.kind === "heartbeat") {
+        if (prevBeat) {
+          // Newest first: prevBeat is later than this one.
+          const gap = new Date(prevBeat.observed_at).getTime() - new Date(item.observed_at).getTime();
+          if (prevBeat.boot_id && item.boot_id && prevBeat.boot_id !== item.boot_id) rows.push({ type: "restart" });
+          else if (gap > 2.5 * intervalMs) rows.push({ type: "gap", seconds: Math.round(gap / 1000) });
+        }
+        prevBeat = item;
+      }
+      rows.push({ type: "item", item });
+    }
+  }
+  const beats = data?.items.filter((i) => i.kind === "heartbeat" && i.delivery === "live") ?? [];
+  const delays = beats.map((b) => new Date(b.received_at).getTime() - new Date(b.observed_at).getTime()).filter((d) => d >= 0);
+  const avgDelay = delays.length ? Math.round(delays.reduce((a, b) => a + b, 0) / delays.length) : null;
+  const sinceLast = data?.last_seen_at ? Math.round((new Date(data.server_time).getTime() - new Date(data.last_seen_at).getTime()) / 1000) : null;
+  const time = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+
+  return (
+    <Card>
+      <CardHeader className="flex flex-row items-start justify-between gap-4 space-y-0">
+        <div>
+          <CardTitle className="flex items-center gap-2">
+            <Activity className={`h-5 w-5 ${!paused && sinceLast !== null && sinceLast <= (data?.interval_sec ?? 15) * 2 ? "text-emerald-600" : ""}`} /> Heartbeats
+          </CardTitle>
+          <CardDescription>
+            The agent sends a heartbeat and a health sample every {data?.interval_sec ?? "–"} s. Only live ones count for status; replayed ones arrived late
+            after an outage and are history.
+          </CardDescription>
+        </div>
+        <Button size="sm" variant="outline" onClick={() => setPaused((p) => !p)}>
+          {paused ? "Resume" : "Pause"}
+        </Button>
+      </CardHeader>
+      <CardContent className="space-y-3">
+        {!data ? (
+          <p className="text-sm text-muted-foreground">Loading…</p>
+        ) : (
+          <>
+            <div className="flex flex-wrap gap-x-6 gap-y-1 text-sm">
+              <span>
+                Last live heartbeat: <strong>{sinceLast === null ? "never" : `${sinceLast} s ago`}</strong>
+              </span>
+              <span>
+                Status: <strong>{data.status ?? "unknown"}</strong>
+              </span>
+              <span>
+                Average delivery delay: <strong>{avgDelay === null ? "–" : `${avgDelay} ms`}</strong>
+              </span>
+              <span className="text-muted-foreground">{paused ? "Paused" : "Updating every 3 s"}</span>
+            </div>
+            <div className="max-h-80 overflow-y-auto rounded-md border">
+              <table className="w-full text-sm">
+                <thead className="sticky top-0 bg-muted text-left text-xs text-muted-foreground">
+                  <tr>
+                    <th className="px-3 py-1.5 font-medium">Time</th>
+                    <th className="px-3 py-1.5 font-medium">Type</th>
+                    <th className="px-3 py-1.5 font-medium">Arrived</th>
+                    <th className="px-3 py-1.5 text-right font-medium">Seq</th>
+                    <th className="px-3 py-1.5 text-right font-medium">Delay</th>
+                    <th className="px-3 py-1.5 font-medium">Details</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {rows.map((r, i) =>
+                    r.type === "gap" ? (
+                      <tr key={i} className="bg-amber-50 dark:bg-amber-950/40">
+                        <td colSpan={6} className="px-3 py-1 text-xs text-amber-800 dark:text-amber-200">
+                          No heartbeat for {r.seconds} s
+                        </td>
+                      </tr>
+                    ) : r.type === "restart" ? (
+                      <tr key={i} className="bg-sky-50 dark:bg-sky-950/40">
+                        <td colSpan={6} className="px-3 py-1 text-xs text-sky-800 dark:text-sky-200">
+                          Agent restarted (new boot id)
+                        </td>
+                      </tr>
+                    ) : (
+                      <tr key={i} className="border-t">
+                        <td className="px-3 py-1 tabular-nums">{time(r.item.observed_at)}</td>
+                        <td className="px-3 py-1">{r.item.kind === "heartbeat" ? "Heartbeat" : "Health sample"}</td>
+                        <td className="px-3 py-1">
+                          {r.item.delivery === "live" ? (
+                            <Badge variant="secondary">live</Badge>
+                          ) : (
+                            <Badge variant="outline" className="border-amber-400 text-amber-700 dark:text-amber-300">
+                              replayed
+                            </Badge>
+                          )}
+                        </td>
+                        <td className="px-3 py-1 text-right tabular-nums">{r.item.seq ?? "–"}</td>
+                        <td className="px-3 py-1 text-right tabular-nums">
+                          {Math.max(0, new Date(r.item.received_at).getTime() - new Date(r.item.observed_at).getTime())} ms
+                        </td>
+                        <td className="px-3 py-1 text-xs text-muted-foreground">
+                          {r.item.kind === "sample"
+                            ? [
+                                r.item.app_ready === null ? null : r.item.app_ready ? "app ready" : "app NOT ready",
+                                r.item.cpu === null ? null : `CPU ${Math.round(r.item.cpu)}%`,
+                                r.item.mem === null ? null : `mem ${Math.round(r.item.mem)}%`,
+                                r.item.printer_state ? `printer ${r.item.printer_state}` : null,
+                              ]
+                                .filter(Boolean)
+                                .join(" · ")
+                            : `boot ${r.item.boot_id?.slice(0, 8) ?? "–"}`}
+                        </td>
+                      </tr>
+                    ),
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </>
+        )}
+      </CardContent>
+    </Card>
+  );
 }
 
 const SIGNAL_TEXT: Record<string, string> = {
@@ -462,6 +619,8 @@ export default function KioskDetailPage() {
                 </CardContent>
               </Card>
             </div>
+
+            <HeartbeatCard kioskId={k.id} />
 
             <RecoveryCard data={data!} />
 

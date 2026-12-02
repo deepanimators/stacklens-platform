@@ -45,6 +45,54 @@ router.get("/kiosks", async (_req, res) => {
 });
 
 /** Device detail: kiosk, last hour of live telemetry and recent incidents. */
+/**
+ * Heartbeat feed: the kiosk's latest heartbeats and health samples, newest first, with how each
+ * arrived (live, or replayed after an outage) and how long it took to reach the server.
+ */
+router.get("/kiosks/:id/heartbeats", async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id)) {
+    res.status(400).json({ error: "Invalid kiosk id" });
+    return;
+  }
+  const limit = Math.min(Math.max(Number(req.query.limit ?? 60) || 60, 10), 300);
+  try {
+    const [items, k] = await Promise.all([
+      pool.query(
+        `SELECT * FROM (
+           SELECT 'heartbeat' AS kind, observed_at, received_at, delivery, seq, boot_id,
+                  NULL::real AS cpu, NULL::real AS mem, NULL::boolean AS app_ready, NULL::text AS printer_state
+             FROM device_events WHERE kiosk_id = $1 AND type = 'heartbeat'
+           UNION ALL
+           SELECT 'sample', observed_at, received_at, delivery, seq, boot_id, cpu, mem, app_ready, printer_state
+             FROM telemetry_samples WHERE kiosk_id = $1
+         ) x ORDER BY observed_at DESC LIMIT $2`,
+        [id, limit],
+      ),
+      pool.query(
+        `SELECT k.status, k.last_seen_at, k.boot_id, mp.interval_sec
+           FROM kiosks k LEFT JOIN monitoring_profiles mp ON mp.id = k.monitoring_profile_id WHERE k.id = $1`,
+        [id],
+      ),
+    ]);
+    if (!k.rows[0]) {
+      res.status(404).json({ error: "Kiosk not found" });
+      return;
+    }
+    res.json({
+      interval_sec: k.rows[0].interval_sec ?? 15,
+      status: k.rows[0].status,
+      last_seen_at: k.rows[0].last_seen_at,
+      boot_id: k.rows[0].boot_id,
+      items: items.rows,
+      server_time: new Date().toISOString(),
+    });
+  } catch (err) {
+    console.error("❌ [Fleet] Heartbeat feed failed:", err);
+    res.status(500).json({ error: "Failed to load heartbeats" });
+  }
+});
+
 router.get("/kiosks/:id", async (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id)) {
