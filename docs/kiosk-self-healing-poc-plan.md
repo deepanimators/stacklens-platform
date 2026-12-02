@@ -492,7 +492,9 @@ The earlier suites still pass:
 - phase 4: 54 of 54;
 - phase 3: 86 of 86;
 - phase 2b: 45 of 45;
-- phase 2: T18b's Slack check failed while this was built, which uncovered a bug from the first half of phase 4.
+- phase 2: 38 of 38.
+
+While this was built, phase 2's T18b Slack check failed, which uncovered a bug from the first half of phase 4 (below). T18b itself was made deterministic: the test now waits for the outbox to drain, and stops the server once after each provider in whatever order the outbox sends them.
 
 **The bug:** the notification sender held Slack and Jira "opened" alerts until the RCA suggestion was ready. The brief replaced the RCA, so every such alert waited the full 20 s.
 - **Fix:** they now wait for the incident's first brief, for at most 15 s.
