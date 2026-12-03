@@ -7,9 +7,10 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { BookOpen, FlaskConical, KeyRound, ShieldCheck, Wrench } from "lucide-react";
+import { BookOpen, FlaskConical, KeyRound, Search, ShieldCheck, Wrench } from "lucide-react";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import AdaptiveLayout from "@/components/adaptive-layout";
+import { RemoteDesktopSwitchCard } from "@/components/remote-desktop";
 import { useToast } from "@/hooks/use-toast";
 import { authenticatedRequest, authManager } from "@/lib/auth";
 
@@ -427,6 +428,59 @@ function CommandKeyCard() {
   );
 }
 
+interface InvestigatorState {
+  env_on: boolean;
+  key_set: boolean;
+  switch_on: boolean;
+  enabled: boolean;
+  model: string;
+}
+
+/** The AI investigator's kill switch (plan §6 phase 5a, D12). It only ever reads; off stops new and running investigations. */
+function InvestigatorCard({ isAdmin }: { isAdmin: boolean }) {
+  const { toast } = useToast();
+  const queryClient = useQueryClient();
+  const { data } = useQuery<InvestigatorState>({
+    queryKey: ["/api/recovery/investigator"],
+    queryFn: () => authenticatedRequest("GET", "/api/recovery/investigator"),
+    refetchInterval: 15000,
+  });
+  const toggle = useMutation({
+    mutationFn: (enabled: boolean) => authenticatedRequest("PUT", "/api/recovery/investigator", { enabled }),
+    onSuccess: (r: InvestigatorState) => {
+      toast({ title: r.switch_on ? "Investigator switched on" : "Investigator switched off", description: r.switch_on ? undefined : "Queued and running investigations stop." });
+      queryClient.invalidateQueries({ queryKey: ["/api/recovery/investigator"] });
+    },
+    onError: (e: Error) => toast({ title: "Not changed", description: e.message, variant: "destructive" }),
+  });
+  if (!data) return null;
+  const missing = [!data.env_on && "STACKLENS_INVESTIGATOR=on", !data.key_set && "ANTHROPIC_API_KEY"].filter(Boolean);
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2">
+          <Search className="h-5 w-5" /> AI investigator
+          <Badge variant={data.enabled ? "default" : "secondary"}>{data.enabled ? "on" : "off"}</Badge>
+        </CardTitle>
+        <CardDescription>
+          Claude looks into an incident with read-only tools (health, heartbeats, diagnostics, app errors, store and fleet comparisons, runbooks, history)
+          and reports findings that cite each tool result. It can't restart, lock or change anything: recovery stays with the playbooks above.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-3 text-sm">
+        <div className="flex items-center gap-3">
+          <Switch checked={data.switch_on} disabled={!isAdmin || toggle.isPending} onCheckedChange={(v) => toggle.mutate(v)} />
+          <span>{data.switch_on ? "Allowed" : "Switched off"}: off stops new investigations and running ones at their next step.</span>
+        </div>
+        {missing.length > 0 && <p className="text-muted-foreground">Also needs {missing.join(" and ")} in the server's environment.</p>}
+        <p className="text-xs text-muted-foreground">
+          {data.model} · at most 12 tool calls, 3 minutes and one diagnostics run per investigation; 6 per kiosk per hour.
+        </p>
+      </CardContent>
+    </Card>
+  );
+}
+
 export default function PlaybooksPage() {
   const user = authManager.getUser();
   const isAdmin = user?.role === "admin" || user?.role === "super_admin";
@@ -462,6 +516,8 @@ export default function PlaybooksPage() {
         )}
         <DryRunReport />
         <Runbooks />
+        <InvestigatorCard isAdmin={isAdmin} />
+        <RemoteDesktopSwitchCard isAdmin={isAdmin} />
         {isAdmin && <CommandKeyCard />}
       </div>
     </AdaptiveLayout>

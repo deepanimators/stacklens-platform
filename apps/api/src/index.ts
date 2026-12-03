@@ -9,11 +9,14 @@ import { apiAccessGate } from "./middleware/api-access.js";
 import agentRoutes from "./routes/agent-routes.js";
 import fleetRoutes from "./routes/fleet-routes.js";
 import incidentRoutes from "./routes/incident-routes.js";
+import remoteRoutes from "./routes/remote-routes.js";
+import { attachRemoteRelay } from "./services/remote/remote-sessions.js";
 import recoveryRoutes from "./routes/recovery-routes.js";
 import { startRuleEngine } from "./services/incidents/rule-engine.js";
 import { startNotificationSender } from "./services/incidents/notifier.js";
 import { startBriefWorker } from "./services/incidents/brief.js";
 import { startBaselineJob } from "./services/incidents/baselines.js";
+import { startInvestigator } from "./services/incidents/investigator.js";
 import { ensureKioskSchema } from "./database/kiosk-schema.js";
 import { startKioskStatusJobs } from "./services/agent-intake.js";
 import enhancedMlRoutes from "./routes/enhanced-ml-training.js";
@@ -195,12 +198,14 @@ app.use((req: any, res: any, next: any) => {
     app.use("/api/agent", agentRoutes);
     app.use("/api/fleet", fleetRoutes);
     app.use("/api/incidents", incidentRoutes);
+    app.use("/api/remote-sessions", remoteRoutes);
     app.use("/api/recovery", recoveryRoutes);
     startKioskStatusJobs();
     startRuleEngine();
     startNotificationSender();
     startBriefWorker();
     startBaselineJob();
+    startInvestigator();
     app.use("/api/ml", mlRoutes);
     app.use("/api/user-training", userTrainingRoutes);
     app.use("/api/database", databaseRouter);
@@ -213,6 +218,8 @@ app.use((req: any, res: any, next: any) => {
 
     // Then register the main catch-all and feature routers
     const server = await registerRoutes(app);
+    // Remote desktop (plan §6 phase 4d): the agent's tunnel and the technician's viewer are upgrades.
+    attachRemoteRelay(server);
 
     console.log("✅ Routes registered successfully (including auth, JIRA, ML, user training, and database management routes)");
 

@@ -72,7 +72,7 @@ type Validation struct {
 
 type commandResult struct {
 	CommandID    int64          `json:"command_id"`
-	Status       string         `json:"status"` // recovered | failed | skipped | interrupted | rejected | released | collected
+	Status       string         `json:"status"` // recovered | failed | skipped | interrupted | rejected | released | collected | ended
 	Reason       string         `json:"reason,omitempty"`
 	FailedStep   string         `json:"failed_step,omitempty"`
 	Action       string         `json:"action,omitempty"`
@@ -272,6 +272,10 @@ func (a *Agent) execute(ctx context.Context, sc SignedCommand) {
 	cfg := a.config()
 	if cmd.Action == "collect_diagnostics" && local.Diagnostics != nil && !*local.Diagnostics {
 		a.finish(cmd.CommandID, commandResult{CommandID: cmd.CommandID, Status: "rejected", Reason: "diagnostics_disabled_on_kiosk", FailedStep: "allow_list", Action: cmd.Action}, true)
+		return
+	}
+	if cmd.Action == "open_remote_session" {
+		a.remoteSession(ctx, cmd, local, cfg) // checks its own allow-list entry
 		return
 	}
 	if err := allowed(cmd, local.Recovery, cfg); err != nil {

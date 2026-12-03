@@ -498,6 +498,92 @@ const KIOSK_SCHEMA_STATEMENTS = [
    )`,
   `CREATE INDEX IF NOT EXISTS brief_feedback_incident_idx ON brief_feedback (incident_id)`,
 
+  // ---------- phase 5a: AI investigator (plan §6 phase 5) ----------
+  `CREATE TABLE IF NOT EXISTS investigations (
+     id SERIAL PRIMARY KEY,
+     incident_id INTEGER NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
+     kiosk_id INTEGER REFERENCES kiosks(id) ON DELETE SET NULL,
+     store_id INTEGER REFERENCES stores(id) ON DELETE SET NULL,
+     trigger TEXT NOT NULL,
+     requested_by INTEGER REFERENCES users(id),
+     status TEXT NOT NULL DEFAULT 'queued',
+     model TEXT,
+     findings JSONB,
+     classification TEXT,
+     stop_reason TEXT,
+     error TEXT,
+     tool_calls INTEGER NOT NULL DEFAULT 0,
+     input_tokens INTEGER NOT NULL DEFAULT 0,
+     output_tokens INTEGER NOT NULL DEFAULT 0,
+     cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+     started_at TIMESTAMPTZ,
+     finished_at TIMESTAMPTZ
+   )`,
+  `CREATE INDEX IF NOT EXISTS investigations_incident_idx ON investigations (incident_id, id)`,
+  `CREATE INDEX IF NOT EXISTS investigations_kiosk_idx ON investigations (kiosk_id, created_at)`,
+  // Every tool call: what was asked, a hash and a redacted, size-capped copy of what came back.
+  `CREATE TABLE IF NOT EXISTS investigation_steps (
+     id BIGSERIAL PRIMARY KEY,
+     investigation_id INTEGER NOT NULL REFERENCES investigations(id) ON DELETE CASCADE,
+     seq INTEGER NOT NULL,
+     tool TEXT NOT NULL,
+     input JSONB,
+     ok BOOLEAN NOT NULL,
+     result JSONB,
+     result_sha256 TEXT,
+     result_bytes INTEGER,
+     duration_ms INTEGER,
+     at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+     UNIQUE (investigation_id, seq)
+   )`,
+  // Switches an admin can flip at runtime (the investigator's kill switch).
+  `CREATE TABLE IF NOT EXISTS feature_switches (
+     name TEXT PRIMARY KEY,
+     enabled BOOLEAN NOT NULL,
+     updated_by INTEGER REFERENCES users(id),
+     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+   )`,
+
+  // ---------- phase 4d: remote desktop (plan §6 phase 4d, D10) ----------
+  // Authenticator (TOTP) secrets for the step-up check before a remote session. A code works once.
+  `CREATE TABLE IF NOT EXISTS user_mfa (
+     user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+     secret TEXT NOT NULL,
+     confirmed_at TIMESTAMPTZ,
+     last_counter BIGINT,
+     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+   )`,
+  // One row per remote desktop session: who, why, each step, and how it ended.
+  `CREATE TABLE IF NOT EXISTS remote_sessions (
+     id SERIAL PRIMARY KEY,
+     kiosk_id INTEGER NOT NULL REFERENCES kiosks(id) ON DELETE CASCADE,
+     incident_id INTEGER REFERENCES incidents(id) ON DELETE SET NULL,
+     store_id INTEGER,
+     requested_by INTEGER REFERENCES users(id),
+     reason TEXT NOT NULL,
+     protocol TEXT NOT NULL DEFAULT 'vnc',
+     max_minutes INTEGER NOT NULL,
+     status TEXT NOT NULL DEFAULT 'requested', -- requested | locking | connecting | active | ending | ended | refused | failed
+     execution_id INTEGER,
+     mfa_checked_at TIMESTAMPTZ NOT NULL,
+     viewer_token_sha256 TEXT NOT NULL,
+     viewer_token_used_at TIMESTAMPTZ,
+     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+     begin_at TIMESTAMPTZ,
+     agent_connected_at TIMESTAMPTZ,
+     viewer_connected_at TIMESTAMPTZ,
+     ends_at TIMESTAMPTZ,
+     ended_at TIMESTAMPTZ,
+     ended_by INTEGER REFERENCES users(id),
+     end_reason TEXT,
+     bytes_to_viewer BIGINT NOT NULL DEFAULT 0,
+     bytes_from_viewer BIGINT NOT NULL DEFAULT 0,
+     result JSONB
+   )`,
+  `CREATE INDEX IF NOT EXISTS remote_sessions_kiosk_idx ON remote_sessions (kiosk_id, created_at)`,
+  `CREATE INDEX IF NOT EXISTS remote_sessions_incident_idx ON remote_sessions (incident_id)`,
+
   // ---------- phase 4: S5 per-device baselines (plan §6 phase 4) ----------
   // Each kiosk's normal CPU and memory, from its own live samples; recomputed every 10 minutes.
   `CREATE TABLE IF NOT EXISTS kiosk_baselines (

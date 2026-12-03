@@ -28,6 +28,7 @@ export default defineConfig({
             "/api": {
                 target: "http://localhost:4001",
                 changeOrigin: true,
+                ws: true, // the remote desktop viewer (plan §6 phase 4d)
             },
         },
     },

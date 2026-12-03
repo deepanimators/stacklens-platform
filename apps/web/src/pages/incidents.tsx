@@ -11,7 +11,16 @@ import { AlertTriangle, PauseCircle, Siren, Wrench } from "lucide-react";
 import AdaptiveLayout from "@/components/adaptive-layout";
 import { useToast } from "@/hooks/use-toast";
 import { authenticatedRequest, authManager } from "@/lib/auth";
-import { BriefSection, OutcomeSection, SupportSection, type IncidentBrief, type SupportSnapshot } from "@/components/incident-support";
+import {
+  BriefSection,
+  InvestigationSection,
+  OutcomeSection,
+  SupportSection,
+  type IncidentBrief,
+  type InvestigationsData,
+  type SupportSnapshot,
+} from "@/components/incident-support";
+import { RemoteDesktopSection, remoteReason, type RemoteSessionRow } from "@/components/remote-desktop";
 
 // Kiosk and store incidents (kiosk self-healing POC, phases 2–4).
 
@@ -109,6 +118,8 @@ interface IncidentDetail {
     my_brief_rating: string | null;
   };
   support: SupportSnapshot | null;
+  investigations?: InvestigationsData;
+  remote_sessions?: RemoteSessionRow[];
   children: IncidentRow[];
   timeline: Array<{ at: string; kind: string; detail: Record<string, any> | null }>;
   notifications: Array<{
@@ -237,6 +248,12 @@ const TIMELINE_LABEL: Record<string, string> = {
   diagnostics_failed: "Diagnostics didn't complete",
   brief_attached: "Incident brief updated",
   outcome_recorded: "Outcome recorded",
+  investigation_started: "AI investigation started",
+  investigation_finished: "AI investigation finished",
+  investigation_stopped: "AI investigation stopped",
+  remote_session_requested: "Remote desktop requested",
+  remote_session_started: "Remote desktop connected (payments locked)",
+  remote_session_ended: "Remote desktop ended",
 };
 
 /** Plain-language reasons for skips, holds and escalations. */
@@ -295,6 +312,12 @@ function describeTimeline(kind: string, d: Record<string, any> | null): string {
   if (kind === "diagnostics_failed") return reasonText(d.reason);
   if (kind === "diagnostics_requested") return d.kiosk_online === false ? "kiosk offline" : "";
   if (kind === "brief_attached") return `${d.source === "rules" ? "rules" : d.source}${d.confidence ? `, ${d.confidence} confidence` : ""}${d.dropped_claims ? `, ${d.dropped_claims} uncited claim(s) dropped` : ""}`;
+  if (kind === "remote_session_requested") return `#${d.session_id} by ${d.by}: “${d.reason}”`;
+  if (kind === "remote_session_started") return `#${d.session_id}${d.payment ? `, payment ${d.payment}` : ""}`;
+  if (kind === "remote_session_ended")
+    return `#${d.session_id} ${d.status}${d.reason ? `: ${remoteReason(d.reason)}` : ""}${d.health_check === false ? " · health check failed" : d.health_check ? " · health check passed" : ""}`;
+  if (kind === "investigation_finished") return d.classification ? `${d.classification}: see AI investigation` : "";
+  if (kind === "investigation_stopped") return String(d.reason ?? d.status ?? "").replace(/_/g, " ");
   if (kind === "outcome_recorded") return `${String(d.outcome ?? "").replace(/_/g, " ")} · by ${d.by}`;
   return "";
 }
@@ -512,7 +535,13 @@ function IncidentSheet({ id, onClose }: { id: number | null; onClose: () => void
 
             <BriefSection incidentId={inc.id} brief={inc.brief} status={inc.brief_status} legacyRca={inc.rca} resolved={!!inc.resolved_at} myRating={inc.my_brief_rating} />
 
+            <InvestigationSection incidentId={inc.id} data={data!.investigations} resolved={!!inc.resolved_at} />
+
             <SupportSection incidentId={inc.id} support={data!.support} resolved={!!inc.resolved_at} />
+
+            {inc.scope !== "store" && (
+              <RemoteDesktopSection incidentId={inc.id} kioskNumber={inc.kiosk_number} resolved={!!inc.resolved_at} sessions={data!.remote_sessions} />
+            )}
 
             {(data!.recovery ?? []).length > 0 && <RecoverySection executions={data!.recovery} isAdmin={isAdmin} />}
 

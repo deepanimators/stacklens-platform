@@ -5,6 +5,7 @@ import { RecoveryError, decideApproval, requestDiagnostics, requestReturnToServi
 import { dryRunReport } from "../services/recovery/dry-run-report.js";
 import { briefComparison, earlyWarningReport, incidentsCsv, recoveryAnalytics } from "../services/recovery/analytics.js";
 import { computeBaselines } from "../services/incidents/baselines.js";
+import { investigatorState, setInvestigatorSwitch } from "../services/incidents/investigator.js";
 import { commandKeyHandovers, commandPublicKey, keyFingerprint, rotateCommandKey } from "../services/recovery/signing.js";
 
 /**
@@ -325,6 +326,32 @@ router.post("/baselines/refresh", requireAdmin, async (_req, res) => {
     res.json({ updated: await computeBaselines() });
   } catch (err) {
     fail(res, err, "Baseline refresh");
+  }
+});
+
+// ---------- AI investigator switch (plan §6 phase 5a) ----------
+
+router.get("/investigator", async (_req, res) => {
+  try {
+    res.json(await investigatorState());
+  } catch (err) {
+    fail(res, err, "Investigator state");
+  }
+});
+
+/** The kill switch: off stops new investigations and running ones at their next turn. */
+router.put("/investigator", requireAdmin, async (req, res) => {
+  const parsed = z.object({ enabled: z.boolean() }).strict().safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: "Invalid request" });
+    return;
+  }
+  try {
+    await setInvestigatorSwitch(parsed.data.enabled, req.user?.id ?? null);
+    console.log(`🔎 [Investigator] Switched ${parsed.data.enabled ? "on" : "off"} by ${req.user?.username ?? req.user?.id}`);
+    res.json(await investigatorState());
+  } catch (err) {
+    fail(res, err, "Investigator switch");
   }
 });
 

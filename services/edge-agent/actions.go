@@ -49,6 +49,8 @@ var compiledActions = map[string]bool{
 	"release_lock":      true,
 	// Read-only: changes nothing on the kiosk (plan §6 phase 4).
 	"collect_diagnostics": true,
+	// A technician's remote desktop session, only with agent.json "remote_desktop" (plan §6 phase 4d).
+	"open_remote_session": true,
 }
 
 // allowed checks a command's parameters against the local allow-list.

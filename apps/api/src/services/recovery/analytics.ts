@@ -268,9 +268,33 @@ export async function briefComparison(days: number) {
       tokens_per_ai_brief: tokens.length ? Math.round(tokens.reduce((a, b) => a + b, 0) / tokens.length) : null,
     };
   });
+  // The investigator (phase 5a) as a third arm: its runs, outcomes, cost and ratings.
+  const inv = await pool.query(
+    `SELECT status, classification, tool_calls, input_tokens + output_tokens AS tokens
+       FROM investigations WHERE created_at > NOW() - make_interval(days => $1)`,
+    [days],
+  );
+  const invRatings = Object.fromEntries(BRIEF_RATINGS.map((k) => [k, fb.rows.find((f) => f.arm === "investigator" && f.rating === k)?.n ?? 0]));
+  const invRated = Object.values(invRatings).reduce((a: number, b: any) => a + Number(b), 0) as number;
+  const doneRuns = inv.rows.filter((x) => x.status === "done");
+  const count = (f: (x: any) => boolean) => inv.rows.filter(f).length;
+  const investigator = {
+    runs: inv.rows.length,
+    done: doneRuns.length,
+    failed_or_stopped: count((x) => ["failed", "stopped"].includes(x.status)),
+    l1: count((x) => x.classification === "L1"),
+    l2: count((x) => x.classification === "L2"),
+    median_tool_calls: round1(quantile(doneRuns.map((x) => Number(x.tool_calls)), 0.5)),
+    tokens_per_run: doneRuns.length ? Math.round(doneRuns.reduce((a, x) => a + Number(x.tokens), 0) / doneRuns.length) : null,
+    feedback: invRatings,
+    rated: invRated,
+    helpful_share: invRated ? Math.round((Number(invRatings.helpful) / invRated) * 1000) / 1000 : null,
+  };
+
   return {
     days,
     generated_at: new Date().toISOString(),
+    investigator,
     share: process.env.STACKLENS_BRIEF_AI_SHARE ?? "1",
     ai_providers: process.env.STACKLENS_BRIEF_AI || null,
     arms,

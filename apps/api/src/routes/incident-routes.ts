@@ -5,6 +5,8 @@ import { recoveryForIncident } from "./recovery-routes.js";
 import { RecoveryError, requestDiagnostics } from "../services/recovery/recovery-engine.js";
 import { requestBrief } from "../services/incidents/brief.js";
 import { redactText } from "../services/redact.js";
+import { InvestigatorError, investigatorState, requestInvestigation } from "../services/incidents/investigator.js";
+import { sessionsFor } from "../services/remote/remote-sessions.js";
 
 /**
  * Kiosk and store incidents (plan §6 phase 2). Mounted at /api/incidents; the API gate has
@@ -92,7 +94,7 @@ router.get("/:id", async (req, res) => {
       res.status(404).json({ error: "Incident not found" });
       return;
     }
-    const [children, timeline, outbox, recovery, support] = await Promise.all([
+    const [children, timeline, outbox, recovery, support, investigations] = await Promise.all([
       pool.query(
         `SELECT ${LIST_COLUMNS} FROM incidents i
            LEFT JOIN stores s ON s.id = i.store_id LEFT JOIN kiosks k ON k.id = i.kiosk_id
@@ -107,8 +109,10 @@ router.get("/:id", async (req, res) => {
       ),
       recoveryForIncident(id),
       supportSnapshot(inc.rows[0]),
+      investigationsFor(id, req.user?.id ?? null),
     ]);
-    res.json({ incident: inc.rows[0], children: children.rows, timeline: timeline.rows, notifications: outbox.rows, recovery, support });
+    const remote_sessions = await sessionsFor({ incidentId: id });
+    res.json({ incident: inc.rows[0], children: children.rows, timeline: timeline.rows, notifications: outbox.rows, recovery, support, investigations, remote_sessions });
   } catch (err) {
     console.error("❌ [Incidents] Detail failed:", err);
     res.status(500).json({ error: "Failed to load incident" });
@@ -233,6 +237,80 @@ router.post("/:id/brief", async (req, res) => {
   } catch (err) {
     console.error("❌ [Incidents] Brief request failed:", err);
     res.status(500).json({ error: "Failed to request a brief" });
+  }
+});
+
+// ---------- AI investigator (plan §6 phase 5a) ----------
+
+async function investigationsFor(incidentId: number, userId: number | null) {
+  const v = await pool.query(
+    `SELECT v.id, v.trigger, v.status, v.model, v.findings, v.classification, v.stop_reason, v.error, v.tool_calls,
+            v.input_tokens, v.output_tokens, v.cache_read_tokens, v.created_at, v.started_at, v.finished_at, u.username AS requested_by,
+            (SELECT f.rating FROM brief_feedback f WHERE f.incident_id = v.incident_id AND f.brief_arm = 'investigator'
+                AND f.user_id IS NOT DISTINCT FROM $2 AND f.brief_generated_at = v.finished_at ORDER BY f.id DESC LIMIT 1) AS my_rating
+       FROM investigations v LEFT JOIN users u ON u.id = v.requested_by
+      WHERE v.incident_id = $1 ORDER BY v.id DESC LIMIT 5`,
+    [incidentId, userId],
+  );
+  const latest = v.rows[0];
+  const steps = latest
+    ? await pool.query(
+        `SELECT seq, tool, input, ok, result, result_bytes, duration_ms, at FROM investigation_steps WHERE investigation_id = $1 ORDER BY seq`,
+        [latest.id],
+      )
+    : { rows: [] as any[] };
+  const state = await investigatorState();
+  return { state: { enabled: state.enabled, env_on: state.env_on, key_set: state.key_set, switch_on: state.switch_on }, runs: v.rows, steps: steps.rows };
+}
+
+/** Investigate: start a read-only AI investigation now. Any signed-in user may ask. */
+router.post("/:id/investigate", async (req, res) => {
+  const id = incidentId(req, res);
+  if (!id) return;
+  try {
+    const investigationId = await requestInvestigation(id, req.user?.id ?? null);
+    res.status(202).json({ investigation_id: investigationId });
+  } catch (err) {
+    if (err instanceof InvestigatorError) {
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
+    console.error("❌ [Incidents] Investigation request failed:", err);
+    res.status(500).json({ error: "Failed to start an investigation" });
+  }
+});
+
+/** Rating of an investigation's findings, counted as the "investigator" arm of the T27 comparison. */
+router.post("/:id/investigations/:iid/feedback", async (req, res) => {
+  const id = incidentId(req, res);
+  const iid = Number(req.params.iid);
+  if (!id) return;
+  const parsed = z.object({ rating: z.enum(["helpful", "wrong_cause", "unsafe_next_step", "not_useful"]) }).strict().safeParse(req.body ?? {});
+  if (!Number.isInteger(iid) || !parsed.success) {
+    res.status(400).json({ error: "Invalid feedback" });
+    return;
+  }
+  try {
+    const v = await pool.query(`SELECT model, finished_at FROM investigations WHERE id = $1 AND incident_id = $2 AND status = 'done'`, [iid, id]);
+    if (!v.rows[0]) {
+      res.status(409).json({ error: "No finished investigation with that id on this incident" });
+      return;
+    }
+    // The run is keyed by its finished_at, copied in SQL: a JS Date would drop the microseconds and never match again.
+    await pool.query(
+      `DELETE FROM brief_feedback WHERE incident_id = $1 AND brief_arm = 'investigator' AND user_id IS NOT DISTINCT FROM $2
+          AND brief_generated_at = (SELECT finished_at FROM investigations WHERE id = $3)`,
+      [id, req.user?.id ?? null, iid],
+    );
+    await pool.query(
+      `INSERT INTO brief_feedback (incident_id, brief_source, brief_arm, brief_generated_at, rating, user_id)
+       SELECT $1, $2, 'investigator', finished_at, $4, $5 FROM investigations WHERE id = $3`,
+      [id, v.rows[0].model ?? "investigator", iid, parsed.data.rating, req.user?.id ?? null],
+    );
+    res.json({ ok: true });
+  } catch (err) {
+    console.error("❌ [Incidents] Investigation feedback failed:", err);
+    res.status(500).json({ error: "Failed to save feedback" });
   }
 });
 

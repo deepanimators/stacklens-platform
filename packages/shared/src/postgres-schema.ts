@@ -910,6 +910,89 @@ export const serviceReturns = pgTable("service_returns", {
     releasedAt: timestamp("released_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
+// Phase 5a: the AI investigator's runs and every tool call it made (audit trail).
+export const investigations = pgTable("investigations", {
+    id: serial("id").primaryKey(),
+    incidentId: integer("incident_id").notNull().references(() => incidents.id, { onDelete: "cascade" }),
+    kioskId: integer("kiosk_id").references(() => kiosks.id, { onDelete: "set null" }),
+    storeId: integer("store_id").references(() => stores.id, { onDelete: "set null" }),
+    trigger: text("trigger").notNull(), // auto | escalation | manual
+    requestedBy: integer("requested_by").references(() => users.id),
+    status: text("status").notNull().default("queued"), // queued | running | done | failed | stopped
+    model: text("model"),
+    findings: jsonb("findings"),
+    classification: text("classification"), // L1 | L2
+    stopReason: text("stop_reason"),
+    error: text("error"),
+    toolCalls: integer("tool_calls").notNull().default(0),
+    inputTokens: integer("input_tokens").notNull().default(0),
+    outputTokens: integer("output_tokens").notNull().default(0),
+    cacheReadTokens: integer("cache_read_tokens").notNull().default(0),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    startedAt: timestamp("started_at", { withTimezone: true }),
+    finishedAt: timestamp("finished_at", { withTimezone: true }),
+});
+
+export const investigationSteps = pgTable("investigation_steps", {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    investigationId: integer("investigation_id").notNull().references(() => investigations.id, { onDelete: "cascade" }),
+    seq: integer("seq").notNull(),
+    tool: text("tool").notNull(),
+    input: jsonb("input"),
+    ok: boolean("ok").notNull(),
+    result: jsonb("result"),
+    resultSha256: text("result_sha256"),
+    resultBytes: integer("result_bytes"),
+    durationMs: integer("duration_ms"),
+    at: timestamp("at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => ({
+    seqIdx: uniqueIndex("investigation_steps_investigation_id_seq_key").on(t.investigationId, t.seq),
+}));
+
+export const featureSwitches = pgTable("feature_switches", {
+    name: text("name").primaryKey(),
+    enabled: boolean("enabled").notNull(),
+    updatedBy: integer("updated_by").references(() => users.id),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+// Phase 4d: authenticator secrets for the remote desktop step-up check.
+export const userMfa = pgTable("user_mfa", {
+    userId: integer("user_id").primaryKey().references(() => users.id, { onDelete: "cascade" }),
+    secret: text("secret").notNull(),
+    confirmedAt: timestamp("confirmed_at", { withTimezone: true }),
+    lastCounter: bigint("last_counter", { mode: "number" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+// Phase 4d: remote desktop sessions brokered by StackLens (D10).
+export const remoteSessions = pgTable("remote_sessions", {
+    id: serial("id").primaryKey(),
+    kioskId: integer("kiosk_id").notNull().references(() => kiosks.id, { onDelete: "cascade" }),
+    incidentId: integer("incident_id").references(() => incidents.id, { onDelete: "set null" }),
+    storeId: integer("store_id"),
+    requestedBy: integer("requested_by").references(() => users.id),
+    reason: text("reason").notNull(),
+    protocol: text("protocol").notNull().default("vnc"),
+    maxMinutes: integer("max_minutes").notNull(),
+    status: text("status").notNull().default("requested"),
+    executionId: integer("execution_id"),
+    mfaCheckedAt: timestamp("mfa_checked_at", { withTimezone: true }).notNull(),
+    viewerTokenSha256: text("viewer_token_sha256").notNull(),
+    viewerTokenUsedAt: timestamp("viewer_token_used_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    beginAt: timestamp("begin_at", { withTimezone: true }),
+    agentConnectedAt: timestamp("agent_connected_at", { withTimezone: true }),
+    viewerConnectedAt: timestamp("viewer_connected_at", { withTimezone: true }),
+    endsAt: timestamp("ends_at", { withTimezone: true }),
+    endedAt: timestamp("ended_at", { withTimezone: true }),
+    endedBy: integer("ended_by").references(() => users.id),
+    endReason: text("end_reason"),
+    bytesToViewer: bigint("bytes_to_viewer", { mode: "number" }).notNull().default(0),
+    bytesFromViewer: bigint("bytes_from_viewer", { mode: "number" }).notNull().default(0),
+    result: jsonb("result"),
+});
+
 // Phase 4: each kiosk's normal CPU and memory from its own live samples (S5 baselines).
 export const kioskBaselines = pgTable("kiosk_baselines", {
     kioskId: integer("kiosk_id").notNull().references(() => kiosks.id, { onDelete: "cascade" }),

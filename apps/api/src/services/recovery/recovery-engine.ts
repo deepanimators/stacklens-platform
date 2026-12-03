@@ -101,7 +101,7 @@ async function storeHoldActive(client: PoolClient, storeId: number | null): Prom
 }
 
 interface NewExecution {
-  kind?: "playbook" | "return_to_service" | "diagnostics";
+  kind?: "playbook" | "return_to_service" | "diagnostics" | "remote_session";
   incidentId: number | null;
   kioskId: number;
   storeId: number | null;
@@ -369,7 +369,7 @@ export async function applyStoreHold(client: PoolClient, storeId: number, storeI
     `UPDATE recovery_steps s SET status = 'cancelled'
        FROM recovery_executions x
       WHERE s.execution_id = x.id AND x.store_id = $1 AND s.status IN ('queued', 'sent', 'claimed')
-        AND x.kind <> 'diagnostics' -- read-only, and most useful during a store outage
+        AND x.kind NOT IN ('diagnostics', 'remote_session') -- read-only / a technician's own session
       RETURNING s.execution_id, x.incident_id`,
     [storeId],
   );
@@ -445,7 +445,7 @@ export async function deliverCommands(kioskId: number): Promise<SignedCommand[]>
         params: row.params ?? {},
         check: row.kind === "playbook" ? row.incident_type : null,
         requires_payment_lock: row.kind === "playbook" ? !!row.requires_payment_lock : row.kind !== "diagnostics",
-        validation: row.validation ?? {},
+        validation: row.kind === "remote_session" ? { timeout_sec: 60 } : row.validation ?? {},
         issued_at: issued.toISOString(),
         expires_at: expires.toISOString(),
         nonce: randomBytes(16).toString("hex"),
@@ -455,7 +455,9 @@ export async function deliverCommands(kioskId: number): Promise<SignedCommand[]>
         `UPDATE recovery_steps SET status = 'sent', nonce = $2, issued_at = $3, expires_at = $4, payload = $5, signature = $6,
                 sent_at = NOW(), result_deadline = NOW() + make_interval(secs => $7)
           WHERE id = $1`,
-        [row.id, body.nonce, issued, expires, signed.payload, signed.signature, row.result_timeout_sec],
+        [row.id, body.nonce, issued, expires, signed.payload, signed.signature,
+         // A remote session's result comes after the session: the deadline covers its whole length.
+         row.kind === "remote_session" ? Number(row.params?.minutes ?? 30) * 60 + 300 : row.result_timeout_sec],
       );
       await client.query(
         `UPDATE recovery_executions SET status = 'running', updated_at = NOW() WHERE id = (SELECT execution_id FROM recovery_steps WHERE id = $1) AND status IN ('queued', 'waiting_payment')`,
@@ -513,9 +515,20 @@ export async function beginCommand(kioskId: number, stepId: number, input: Begin
     if (!row) return { go: false, reason: "unknown_command" };
 
     let reason: string | null = null;
+    // A technician's remote session isn't an automatic action: store holds, the breaker and
+    // maintenance windows don't stop it, but the session must still be wanted (plan §6 phase 4d).
+    const remote = row.kind === "remote_session";
+    let session: any = null;
+    if (remote) {
+      const rs = await client.query(`SELECT id, status FROM remote_sessions WHERE execution_id = $1 FOR UPDATE`, [row.execution_id]);
+      session = rs.rows[0];
+    }
     if (!["sent", "claimed"].includes(row.status)) reason = `command_${row.status}`;
     else if (!["running", "queued", "waiting_payment"].includes(row.execution_status)) reason = `execution_${row.execution_status}`;
-    else if (row.kind === "playbook" && (!row.incident_id || row.resolved_at)) reason = "incident_resolved";
+    else if (remote && (!session || session.status !== "requested")) reason = `session_${session?.status ?? "missing"}`;
+    else if (remote) {
+      /* no automatic-action checks */
+    } else if (row.kind === "playbook" && (!row.incident_id || row.resolved_at)) reason = "incident_resolved";
     else if (await storeHoldActive(client, row.store_id)) reason = "store_hold";
     else if (row.breaker_open_at) reason = "circuit_breaker_open";
     else if (row.maintenance_until && new Date(row.maintenance_until).getTime() > Date.now()) reason = "maintenance_window";
@@ -553,7 +566,12 @@ export async function beginCommand(kioskId: number, stepId: number, input: Begin
         WHERE id = $1`,
       [row.execution_id, row.kind === "playbook" ? attempt.rows[0].n : null],
     );
-    if (row.incident_id) await addTimeline(client, row.incident_id, "action_in_flight", { command_id: stepId });
+    if (remote) {
+      await client.query(
+        `UPDATE remote_sessions SET status = 'connecting', begin_at = NOW(), ends_at = NOW() + make_interval(mins => max_minutes) WHERE id = $1`,
+        [session.id],
+      );
+    } else if (row.incident_id) await addTimeline(client, row.incident_id, "action_in_flight", { command_id: stepId });
     return { go: true, go_expires_at: new Date(go.rows[0].go_expires_at).toISOString() };
   });
 }
@@ -631,12 +649,16 @@ export async function handleCommandResult(client: PoolClient, kioskId: number, p
 
   const incidentId: number | null = st.incident_id;
   const detail = { command_id: stepId, status, reason: payload.reason ?? null, failed_step: payload.failed_step ?? null, late, lock_after: lockAfter };
-  if (incidentId) await addTimeline(client, incidentId, "command_result", detail);
+  if (incidentId && st.kind !== "remote_session") await addTimeline(client, incidentId, "command_result", detail);
   // An action that was in flight when a store hold started is recorded on the store incident (T17c).
   if (st.in_flight_at && st.parent_incident_id) await addTimeline(client, st.parent_incident_id, "in_flight_action_result", { ...detail, incident_id: incidentId });
 
   if (st.kind === "return_to_service") {
     await handleReturnResult(client, kioskId, st, status, payload);
+    return;
+  }
+  if (st.kind === "remote_session") {
+    await handleRemoteResult(client, st, status, payload);
     return;
   }
 
@@ -906,6 +928,67 @@ async function handleDiagnosticsResult(client: PoolClient, kioskId: number, st: 
   if (st.incident_id) await addTimeline(client, st.incident_id, "diagnostics_failed", { reason, failed_step: payload.failed_step ?? null });
 }
 
+// ---------- remote desktop (plan §6 phase 4d, D10) ----------
+
+/**
+ * Queues the signed `open_remote_session` command for a session the caller has already checked
+ * (technician, authenticator code, incident, limits). The agent takes the lock, checks payments and
+ * calls begin before it opens the tunnel.
+ */
+export async function queueRemoteSession(client: PoolClient, s: { sessionId: number; kioskId: number; storeId: number | null; incidentId: number | null;
+  userId: number; minutes: number; protocol: string }): Promise<number> {
+  const x = await recordExecution(client, {
+    kind: "remote_session", incidentId: s.incidentId, kioskId: s.kioskId, storeId: s.storeId, playbookId: null, status: "queued",
+    requestedBy: "user", requestedByUser: s.userId, evidence: { remote_session_id: s.sessionId },
+  });
+  await queueStep(client, x, s.kioskId, "open_remote_session", { session_id: s.sessionId, minutes: s.minutes, protocol: s.protocol });
+  return x;
+}
+
+/** Cancels a session's command if the agent hasn't claimed it yet. Returns true if it did. */
+export async function cancelRemoteCommand(client: PoolClient, executionId: number): Promise<boolean> {
+  const r = await client.query(
+    `UPDATE recovery_steps SET status = 'cancelled' WHERE execution_id = $1 AND status IN ('queued', 'sent') AND claimed_at IS NULL RETURNING id`,
+    [executionId],
+  );
+  if (!r.rowCount) return false;
+  await finishExecution(client, executionId, "cancelled", "session_ended_before_delivery");
+  return true;
+}
+
+async function endRemoteSessionRow(client: PoolClient, executionId: number, status: string, reason: string, incidentId: number | null, result?: unknown) {
+  const r = await client.query(
+    `UPDATE remote_sessions SET status = $2, end_reason = COALESCE(end_reason, $3), ended_at = COALESCE(ended_at, NOW()), result = COALESCE($4, result)
+      WHERE execution_id = $1 AND status NOT IN ('ended', 'refused', 'failed') RETURNING id`,
+    [executionId, status, reason, result ?? null],
+  );
+  if (r.rows[0] && incidentId) await addTimeline(client, incidentId, "remote_session_ended", { session_id: r.rows[0].id, status, reason });
+}
+
+async function handleRemoteResult(client: PoolClient, st: any, status: string, payload: ResultPayload) {
+  const reason = payload.reason ?? null;
+  const ok = status === "ended";
+  const refused = status === "skipped" || status === "rejected";
+  await finishExecution(client, st.execution_id, ok ? "ended" : refused ? "skipped" : "failed", reason, status);
+  const s = await client.query(`SELECT id, end_reason FROM remote_sessions WHERE execution_id = $1`, [st.execution_id]);
+  const endReason = refused ? reason : s.rows[0]?.end_reason ?? reason ?? (ok ? "ended" : "failed");
+  await client.query(
+    `UPDATE remote_sessions SET status = $2, end_reason = $3, ended_at = COALESCE(ended_at, NOW()), result = $4 WHERE execution_id = $1`,
+    [st.execution_id, ok ? "ended" : refused ? "refused" : "failed", endReason, payload],
+  );
+  const lockAfter = payload.lock?.state_after ?? null;
+  if (st.incident_id) {
+    await addTimeline(client, st.incident_id, "remote_session_ended", {
+      session_id: s.rows[0]?.id ?? null, status: ok ? "ended" : refused ? "refused" : "failed", reason: endReason,
+      health_check: payload.validation?.ok ?? null, lock_after: lockAfter,
+    });
+    // The kiosk failed its health check after the session: it stays out of service (plan §3).
+    if (!ok && !refused && lockAfter && lockAfter !== "released" && lockAfter !== "none") {
+      await escalate(client, st.incident_id, "remote_session_left_kiosk_locked", { reason });
+    }
+  }
+}
+
 // ---------- sweeps ----------
 
 /** No result by the deadline → outcome_unknown and escalate; never a second command (rule 9, T14). */
@@ -918,6 +1001,11 @@ export async function sweepDeadlines() {
     );
     for (const s of r.rows) {
       const x = await client.query(`SELECT incident_id, kind FROM recovery_executions WHERE id = $1`, [s.execution_id]);
+      if (x.rows[0]?.kind === "remote_session") {
+        await finishExecution(client, s.execution_id, "outcome_unknown", "no_result_by_deadline");
+        await endRemoteSessionRow(client, s.execution_id, "failed", "no_result_from_kiosk", x.rows[0].incident_id);
+        continue;
+      }
       if (x.rows[0]?.kind === "diagnostics") {
         await finishExecution(client, s.execution_id, "failed", "no_result_by_deadline", "failed");
         if (x.rows[0].incident_id) await addTimeline(client, x.rows[0].incident_id, "diagnostics_failed", { command_id: Number(s.id), reason: "no_result_by_deadline" });
@@ -939,6 +1027,7 @@ export async function sweepDeadlines() {
     for (const s of stale.rows) {
       const x = await client.query(`SELECT incident_id, kind FROM recovery_executions WHERE id = $1`, [s.execution_id]);
       await finishExecution(client, s.execution_id, "skipped", "not_delivered");
+      if (x.rows[0]?.kind === "remote_session") await endRemoteSessionRow(client, s.execution_id, "failed", "kiosk_did_not_answer", x.rows[0].incident_id);
       if (x.rows[0]?.kind === "diagnostics" && x.rows[0].incident_id) {
         await addTimeline(client, x.rows[0].incident_id, "diagnostics_failed", { reason: "not_delivered" });
       }

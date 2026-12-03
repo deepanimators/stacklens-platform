@@ -6,7 +6,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
-import { ChevronDown, Compass, RefreshCw, Stethoscope } from "lucide-react";
+import { ChevronDown, Compass, RefreshCw, Search, Stethoscope } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import { authenticatedRequest } from "@/lib/auth";
 
@@ -625,5 +625,226 @@ export function OutcomeSection({ incidentId, recorded }: {
         )}
       </div>
     </section>
+  );
+}
+
+// ---------- the AI investigator (plan §6 phase 5a) ----------
+
+export interface InvestigationRun {
+  id: number;
+  trigger: string;
+  status: "queued" | "running" | "done" | "failed" | "stopped";
+  model: string | null;
+  findings: {
+    hypotheses: Array<{ text: string; status: "supported" | "ruled_out" | "open"; steps: number[] }>;
+    conclusion: { text: string; confidence: string; steps: number[] } | null;
+    classification: "L1" | "L2";
+    next_step: { text: string; who: string; steps: number[] } | null;
+    case_summary: string;
+    dropped_claims: number;
+    thin: boolean;
+  } | null;
+  classification: string | null;
+  stop_reason: string | null;
+  error: string | null;
+  tool_calls: number;
+  input_tokens: number;
+  output_tokens: number;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  requested_by: string | null;
+  my_rating: string | null;
+}
+export interface InvestigationsData {
+  state: { enabled: boolean; env_on: boolean; key_set: boolean; switch_on: boolean };
+  runs: InvestigationRun[];
+  steps: Array<{ seq: number; tool: string; input: Record<string, unknown>; ok: boolean; result: unknown; result_bytes: number; duration_ms: number; at: string }>;
+}
+
+const RUN_STYLE: Record<string, string> = {
+  queued: "bg-slate-200 text-slate-800 dark:bg-slate-700 dark:text-slate-100",
+  running: "bg-sky-100 text-sky-800 dark:bg-sky-900/40 dark:text-sky-200",
+  done: "bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-200",
+  failed: "bg-red-100 text-red-800 dark:bg-red-900/40 dark:text-red-200",
+  stopped: "bg-amber-100 text-amber-900 dark:bg-amber-900/40 dark:text-amber-200",
+};
+const HYP_STYLE: Record<string, string> = {
+  supported: "bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-200",
+  ruled_out: "bg-slate-200 text-slate-700 line-through dark:bg-slate-700 dark:text-slate-200",
+  open: "bg-amber-100 text-amber-900 dark:bg-amber-900/40 dark:text-amber-200",
+};
+const STOP_TEXT: Record<string, string> = {
+  switched_off: "the investigator was switched off",
+  deadline: "it reached the 3-minute limit",
+  token_budget: "it reached its token budget",
+  turn_limit: "it reached its turn limit",
+  no_findings: "it ended without findings",
+  provider_error: "the AI provider failed",
+  refusal: "Claude declined",
+  max_tokens: "a turn was cut off",
+  interrupted: "the server restarted during it",
+  server_error: "a server error",
+};
+const WHO_TEXT: Record<string, string> = { ...WHO_LABEL, app_team: "App team" };
+
+export function InvestigationSection({ incidentId, data, resolved }: { incidentId: number; data: InvestigationsData | undefined; resolved: boolean }) {
+  const { toast } = useToast();
+  const queryClient = useQueryClient();
+  const [openStep, setOpenStep] = useState<number | null>(null);
+  const [showSteps, setShowSteps] = useState(false);
+  const start = useMutation({
+    mutationFn: () => authenticatedRequest("POST", `/api/incidents/${incidentId}/investigate`),
+    onSuccess: () => {
+      toast({ title: "Investigation started", description: "Read-only: it looks, it doesn't change anything." });
+      queryClient.invalidateQueries({ queryKey: ["/api/incidents", incidentId] });
+    },
+    onError: (e: Error) => toast({ title: "Couldn't start", description: e.message, variant: "destructive" }),
+  });
+  const rate = useMutation({
+    mutationFn: ({ id, rating }: { id: number; rating: string }) =>
+      authenticatedRequest("POST", `/api/incidents/${incidentId}/investigations/${id}/feedback`, { rating }),
+    onSuccess: () => {
+      toast({ title: "Thanks: feedback saved" });
+      queryClient.invalidateQueries({ queryKey: ["/api/incidents", incidentId] });
+    },
+    onError: (e: Error) => toast({ title: "Feedback not saved", description: e.message, variant: "destructive" }),
+  });
+  if (!data) return null;
+  const run = data.runs[0];
+  const busy = run && (run.status === "queued" || run.status === "running");
+  const offReason = !data.state.env_on ? "STACKLENS_INVESTIGATOR isn't on" : !data.state.key_set ? "no ANTHROPIC_API_KEY" : !data.state.switch_on ? "switched off on the Playbooks page" : "";
+  if (!run && !data.state.enabled) return null; // nothing to show while it's off and has never run
+  const f = run?.findings;
+  const pick = (n: number) => {
+    setShowSteps(true);
+    setOpenStep(n);
+    setTimeout(() => document.getElementById(`inv-${incidentId}-${n}`)?.scrollIntoView({ block: "nearest", behavior: "smooth" }), 50);
+  };
+
+  return (
+    <section className="space-y-3">
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="flex items-center gap-2 text-sm font-semibold">
+          <Search className="h-4 w-4" /> AI investigation
+          <span className="font-normal text-muted-foreground">· read-only</span>
+        </h3>
+        {!resolved && (
+          <Button size="sm" variant="outline" disabled={!data.state.enabled || !!busy || start.isPending} title={offReason || undefined} onClick={() => start.mutate()}>
+            <Search className={`mr-1 h-3.5 w-3.5 ${busy ? "animate-pulse" : ""}`} /> {busy ? "Investigating…" : "Investigate"}
+          </Button>
+        )}
+      </div>
+      {!data.state.enabled && <p className="text-xs text-muted-foreground">The investigator is off ({offReason}).</p>}
+      {run && (
+        <p className="text-xs text-muted-foreground">
+          <Badge className={`mr-2 border-0 ${RUN_STYLE[run.status]}`}>{run.status}</Badge>
+          {run.trigger === "manual" ? `asked by ${run.requested_by ?? "an operator"}` : run.trigger === "escalation" ? "after the escalation" : "when the incident opened"}
+          {" · "}
+          {run.tool_calls} of 12 tool calls · {(run.input_tokens + run.output_tokens).toLocaleString()} tokens
+          {run.finished_at && run.started_at ? ` · ${Math.round((new Date(run.finished_at).getTime() - new Date(run.started_at).getTime()) / 1000)} s` : ""}
+          {run.model ? ` · ${run.model}` : ""}
+        </p>
+      )}
+      {run && ["failed", "stopped"].includes(run.status) && (
+        <p className="text-sm text-muted-foreground">
+          Stopped because {STOP_TEXT[run.stop_reason ?? ""] ?? run.stop_reason}
+          {run.error ? ` (${run.error})` : ""}. The incident brief above still applies.
+        </p>
+      )}
+      {f && (
+        <div className="space-y-2 text-sm">
+          {f.conclusion ? (
+            <div>
+              <Badge className={`mr-2 border-0 ${f.classification === "L1" ? "bg-sky-600 text-white" : "bg-purple-600 text-white"}`}>{f.classification}</Badge>
+              <Badge className={`mr-2 border-0 ${CONFIDENCE_STYLE[f.conclusion.confidence] ?? CONFIDENCE_STYLE.low}`}>{f.conclusion.confidence}</Badge>
+              {f.conclusion.text}
+              <StepCites steps={f.conclusion.steps} onPick={pick} />
+            </div>
+          ) : (
+            <p className="text-muted-foreground">No conclusion backed by evidence.</p>
+          )}
+          {f.next_step && (
+            <div className="rounded-md border p-3">
+              <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">Suggested next step · {WHO_TEXT[f.next_step.who] ?? f.next_step.who}</p>
+              <p className="mt-1">
+                {f.next_step.text}
+                <StepCites steps={f.next_step.steps} onPick={pick} />
+              </p>
+              <p className="mt-1 text-xs text-muted-foreground">A suggestion only: the investigator can't act. Playbooks, approvals and the safety checks decide.</p>
+            </div>
+          )}
+          {f.hypotheses.length > 0 && (
+            <div>
+              <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">What it checked</p>
+              <ul className="mt-1 space-y-1">
+                {f.hypotheses.map((h, i) => (
+                  <li key={i}>
+                    <Badge className={`mr-2 border-0 ${HYP_STYLE[h.status]}`}>{h.status.replace("_", " ")}</Badge>
+                    {h.text}
+                    <StepCites steps={h.steps} onPick={pick} />
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {f.classification === "L2" && f.case_summary && (
+            <div className="rounded-md border border-purple-200 bg-purple-50 p-3 dark:border-purple-900 dark:bg-purple-950/40">
+              <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">Case for the people who fix it</p>
+              <p className="mt-1 whitespace-pre-wrap">{f.case_summary}</p>
+            </div>
+          )}
+          {f.dropped_claims > 0 && <p className="text-xs text-muted-foreground">{f.dropped_claims} claim(s) without a cited tool result were left out.</p>}
+          {run.status === "done" && (
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="text-muted-foreground">Were these findings right?</span>
+              {Object.entries(RATING_LABEL).map(([k, label]) => (
+                <Button key={k} size="sm" variant={run.my_rating === k ? "default" : "outline"} className="h-7 px-2 text-xs" disabled={rate.isPending}
+                  onClick={() => rate.mutate({ id: run.id, rating: k })}>
+                  {label}
+                </Button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+      {data.steps.length > 0 && (
+        <Collapsible open={showSteps || !!busy} onOpenChange={setShowSteps}>
+          <CollapsibleTrigger className="flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground">
+            <ChevronDown className={`h-3.5 w-3.5 transition-transform ${showSteps || busy ? "" : "-rotate-90"}`} />
+            Steps ({data.steps.length}): every tool call, as recorded in the audit trail
+          </CollapsibleTrigger>
+          <CollapsibleContent>
+            <ol className="mt-2 space-y-1 text-xs">
+              {data.steps.map((s) => (
+                <li key={s.seq} id={`inv-${incidentId}-${s.seq}`} className={`rounded px-1 py-0.5 ${openStep === s.seq ? "bg-amber-100 dark:bg-amber-900/40" : ""}`}>
+                  <button type="button" className="flex w-full gap-2 text-left" onClick={() => setOpenStep(openStep === s.seq ? null : s.seq)}>
+                    <span className="w-6 shrink-0 font-mono text-muted-foreground">{s.seq}</span>
+                    <span className="font-mono">{s.tool}</span>
+                    <span className="truncate text-muted-foreground">{Object.keys(s.input ?? {}).length ? JSON.stringify(s.input) : ""}</span>
+                    <span className={`ml-auto shrink-0 ${s.ok ? "text-muted-foreground" : "text-red-600"}`}>{s.ok ? `${s.duration_ms} ms` : "error"}</span>
+                  </button>
+                  {openStep === s.seq && (
+                    <pre className="mt-1 max-h-56 overflow-auto whitespace-pre-wrap break-words rounded bg-muted p-2 font-mono text-[11px]">{JSON.stringify(s.result, null, 2)}</pre>
+                  )}
+                </li>
+              ))}
+            </ol>
+          </CollapsibleContent>
+        </Collapsible>
+      )}
+    </section>
+  );
+}
+
+function StepCites({ steps, onPick }: { steps: number[]; onPick: (n: number) => void }) {
+  return (
+    <span className="ml-1 inline-flex flex-wrap gap-1 align-middle">
+      {steps.map((n) => (
+        <button key={n} type="button" onClick={() => onPick(n)} className="rounded bg-muted px-1 font-mono text-[11px] text-muted-foreground hover:text-foreground" title="Show this step">
+          step {n}
+        </button>
+      ))}
+    </span>
   );
 }

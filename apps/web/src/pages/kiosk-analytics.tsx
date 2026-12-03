@@ -62,7 +62,20 @@ interface BriefArm {
   first_action_min: { median: number | null; with_action: number };
   tokens_per_ai_brief: number | null;
 }
+interface InvestigatorReport {
+  runs: number;
+  done: number;
+  failed_or_stopped: number;
+  l1: number;
+  l2: number;
+  median_tool_calls: number | null;
+  tokens_per_run: number | null;
+  feedback: Record<string, number>;
+  rated: number;
+  helpful_share: number | null;
+}
 interface BriefReport {
+  investigator?: InvestigatorReport;
   share: string;
   ai_providers: string | null;
   arms: BriefArm[];
@@ -404,6 +417,20 @@ export default function KioskAnalyticsPage() {
                   </TableBody>
                 </Table>
                 <p className="mt-2 text-xs text-muted-foreground">{briefs.data.note}</p>
+                {briefs.data.investigator && briefs.data.investigator.runs > 0 && (() => {
+                  const v = briefs.data!.investigator!;
+                  return (
+                    <div className="mt-4 rounded-md border p-3 text-sm">
+                      <p className="font-medium">AI investigator (read-only)</p>
+                      <p className="mt-1 text-muted-foreground">
+                        {v.runs} run(s): {v.done} finished ({v.l1} L1, {v.l2} L2), {v.failed_or_stopped} stopped or failed · median {v.median_tool_calls ?? "–"} tool
+                        calls · {v.tokens_per_run === null ? "–" : v.tokens_per_run.toLocaleString()} tokens per run · ratings helpful / wrong cause / unsafe / not
+                        useful: {v.feedback.helpful ?? 0} / {v.feedback.wrong_cause ?? 0} / {v.feedback.unsafe_next_step ?? 0} / {v.feedback.not_useful ?? 0}
+                        {v.helpful_share === null ? "" : ` (${Math.round(v.helpful_share * 100)}% helpful of ${v.rated})`}
+                      </p>
+                    </div>
+                  );
+                })()}
               </>
             )}
           </CardContent>

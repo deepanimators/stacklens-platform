@@ -44,6 +44,9 @@ type LocalConfig struct {
 	Recovery *RecoveryConfig `json:"recovery,omitempty"`
 	// Diagnostics set to false refuses collect_diagnostics. It's read-only, so it's on by default.
 	Diagnostics *bool `json:"diagnostics,omitempty"`
+	// RemoteDesktop opts the kiosk in to brokered remote desktop sessions (plan §6 phase 4d). Absent:
+	// every open_remote_session command is refused.
+	RemoteDesktop *RemoteDesktopConfig `json:"remote_desktop,omitempty"`
 }
 
 func identityPath(dataDir string) string    { return filepath.Join(dataDir, "identity.json") }
