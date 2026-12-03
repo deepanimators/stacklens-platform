@@ -1,6 +1,6 @@
 # StackLens Kiosk Self-Healing — End-to-End Solution
 
-Version 1.4 (proposed) · 27 Nov 2026 · Companion to the delivery plan [kiosk-self-healing-poc-plan.md](kiosk-self-healing-poc-plan.md) (v0.13), which holds the data model, rules and test cases.
+Version 1.4 (proposed) · 27 Nov 2026 · Companion to the delivery plan [kiosk-self-healing-poc-plan.md](kiosk-self-healing-poc-plan.md) (v0.14), which holds the data model, rules and test cases.
 
 StackLens already receives POS events, watches server logs, analyses uploaded files, stores errors in PostgreSQL, shows dashboards, suggests causes with AI, and sends alerts to Slack, PagerDuty and Jira. This solution keeps all of that and adds four things:
 
