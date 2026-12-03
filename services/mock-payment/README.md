@@ -21,6 +21,19 @@ node services/mock-payment/server.mjs      # http://127.0.0.1:4010
 | `MOCK_PAYMENT_DATA` | `services/mock-payment/data` | state folder (git-ignored) |
 | `MOCK_PAYMENT_TOKEN` | none | if set, every request needs `Authorization: Bearer <token>` |
 
+## Status page
+
+Open the service's root address (for example `http://127.0.0.1:4010/`) in a browser. It shows, refreshed every second:
+
+- each kiosk's **maintenance lock** (who holds it and for how long) and **open payments**, with
+  Complete and Abort buttons;
+- the last 20 transactions;
+- the **fault switches**, with buttons to turn them on and off.
+
+There's no button to release a lock: only its owner can, which is the safeguard StackLens relies
+on (use Return to service in StackLens). With `MOCK_PAYMENT_TOKEN` set, the page loads but can't
+read the state.
+
 ## Adapter interface (used by the agent)
 
 | Call | Route | Notes |

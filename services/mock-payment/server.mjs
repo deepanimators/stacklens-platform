@@ -14,7 +14,8 @@
  *
  * The /v1 routes are the adapter interface the edge agent uses (payment state, lock, read-back,
  * release); the kiosk app uses the payment routes. /_admin holds the fault switches and is never
- * affected by them.
+ * affected by them. GET / is a status page (status.html): locks, open payments, recent
+ * transactions and the fault switches, refreshed every second.
  */
 import { createServer } from "node:http";
 import { randomUUID } from "node:crypto";
@@ -27,6 +28,7 @@ const PORT = Number(process.env.MOCK_PAYMENT_PORT || 4010);
 const TOKEN = process.env.MOCK_PAYMENT_TOKEN || "";
 const DATA_DIR = resolve(process.env.MOCK_PAYMENT_DATA || join(dirname(fileURLToPath(import.meta.url)), "data"));
 const STATE_FILE = join(DATA_DIR, "state.json");
+const STATUS_PAGE = join(dirname(fileURLToPath(import.meta.url)), "status.html");
 
 // ---------- durable state ----------
 
@@ -111,6 +113,12 @@ async function handle(req, res) {
   const url = new URL(req.url, "http://mock");
   const path = url.pathname.replace(/\/+$/, "") || "/";
   const parts = path.split("/").filter(Boolean);
+
+  // The status page itself holds no data; it reads /_admin/state, which needs the token if one is set.
+  if (req.method === "GET" && path === "/") {
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+    return res.end(readFileSync(STATUS_PAGE, "utf8"));
+  }
 
   if (TOKEN && req.headers.authorization !== `Bearer ${TOKEN}`) return send(res, 401, { error: "unauthorized" });
 
@@ -246,7 +254,8 @@ const server = createServer((req, res) => {
       if (!res.headersSent && !req.socket.destroyed) send(res, err.status || 500, { error: err.message || "internal error" });
     })
     .finally(() => {
-      if (req.url !== "/health") console.log(`[mock-payment] ${req.method} ${req.url} → ${res.statusCode}${req.socket.destroyed && !res.writableEnded ? " (dropped)" : ""} ${Date.now() - started}ms`);
+      // The status page polls every second; don't fill the log with it.
+      if (!["/health", "/", "/_admin/state"].includes(req.url)) console.log(`[mock-payment] ${req.method} ${req.url} → ${res.statusCode}${req.socket.destroyed && !res.writableEnded ? " (dropped)" : ""} ${Date.now() - started}ms`);
     });
 });
 server.listen(PORT, HOST, () => {
