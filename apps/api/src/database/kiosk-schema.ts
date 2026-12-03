@@ -484,6 +484,20 @@ const KIOSK_SCHEMA_STATEMENTS = [
      ADD COLUMN IF NOT EXISTS command_key_fp TEXT,
      ADD COLUMN IF NOT EXISTS command_key_seen_at TIMESTAMPTZ`,
 
+  // ---------- phase 4: brief feedback for the rules-vs-AI comparison (T27) ----------
+  `CREATE TABLE IF NOT EXISTS brief_feedback (
+     id SERIAL PRIMARY KEY,
+     incident_id INTEGER NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
+     brief_source TEXT NOT NULL,
+     brief_arm TEXT,
+     brief_generated_at TIMESTAMPTZ,
+     rating TEXT NOT NULL,
+     comment TEXT,
+     user_id INTEGER REFERENCES users(id),
+     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+   )`,
+  `CREATE INDEX IF NOT EXISTS brief_feedback_incident_idx ON brief_feedback (incident_id)`,
+
   // ---------- phase 4: S5 per-device baselines (plan §6 phase 4) ----------
   // Each kiosk's normal CPU and memory, from its own live samples; recomputed every 10 minutes.
   `CREATE TABLE IF NOT EXISTS kiosk_baselines (

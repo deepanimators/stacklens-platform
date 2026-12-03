@@ -77,14 +77,16 @@ router.get("/:id", async (req, res) => {
   try {
     const inc = await pool.query(
       `SELECT ${LIST_COLUMNS}, i.rca, i.hold_released_at, u.username AS hold_released_by,
-              i.brief, i.brief_requested_at, i.confirmed_cause, i.action_taken, i.outcome, i.outcome_at, uo.username AS outcome_by
+              i.brief, i.brief_requested_at, i.confirmed_cause, i.action_taken, i.outcome, i.outcome_at, uo.username AS outcome_by,
+              (SELECT f.rating FROM brief_feedback f WHERE f.incident_id = i.id AND f.user_id IS NOT DISTINCT FROM $2
+                  AND f.brief_generated_at = (i.brief->>'generated_at')::timestamptz ORDER BY f.id DESC LIMIT 1) AS my_brief_rating
          FROM incidents i
          LEFT JOIN stores s ON s.id = i.store_id
          LEFT JOIN kiosks k ON k.id = i.kiosk_id
          LEFT JOIN users u ON u.id = i.hold_released_by
          LEFT JOIN users uo ON uo.id = i.outcome_by
         WHERE i.id = $1`,
-      [id],
+      [id, req.user?.id ?? null],
     );
     if (inc.rows.length === 0) {
       res.status(404).json({ error: "Incident not found" });
@@ -231,6 +233,44 @@ router.post("/:id/brief", async (req, res) => {
   } catch (err) {
     console.error("❌ [Incidents] Brief request failed:", err);
     res.status(500).json({ error: "Failed to request a brief" });
+  }
+});
+
+const briefFeedbackBody = z.object({
+  rating: z.enum(["helpful", "wrong_cause", "unsafe_next_step", "not_useful"]),
+  comment: z.string().trim().max(500).optional(),
+}).strict();
+
+/** Operator feedback on the brief shown now (T27: rules vs AI). One rating per person per brief. */
+router.post("/:id/brief-feedback", async (req, res) => {
+  const id = incidentId(req, res);
+  if (!id) return;
+  const parsed = briefFeedbackBody.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: "Invalid feedback", details: parsed.error.flatten() });
+    return;
+  }
+  try {
+    const inc = await pool.query(`SELECT brief FROM incidents WHERE id = $1`, [id]);
+    const brief = inc.rows[0]?.brief;
+    if (!brief) {
+      res.status(409).json({ error: "This incident has no brief yet" });
+      return;
+    }
+    await pool.query(
+      `DELETE FROM brief_feedback WHERE incident_id = $1 AND user_id IS NOT DISTINCT FROM $2 AND brief_generated_at = $3::timestamptz`,
+      [id, req.user?.id ?? null, brief.generated_at],
+    );
+    await pool.query(
+      `INSERT INTO brief_feedback (incident_id, brief_source, brief_arm, brief_generated_at, rating, comment, user_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [id, brief.source ?? "rules", brief.arm ?? "rules", brief.generated_at, parsed.data.rating,
+       parsed.data.comment ? redactText(parsed.data.comment) : null, req.user?.id ?? null],
+    );
+    res.json({ ok: true });
+  } catch (err) {
+    console.error("❌ [Incidents] Brief feedback failed:", err);
+    res.status(500).json({ error: "Failed to save feedback" });
   }
 });
 

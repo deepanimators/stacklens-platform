@@ -3,7 +3,7 @@ import { z } from "zod";
 import { pool } from "../database/db.js";
 import { RecoveryError, decideApproval, requestDiagnostics, requestReturnToService } from "../services/recovery/recovery-engine.js";
 import { dryRunReport } from "../services/recovery/dry-run-report.js";
-import { earlyWarningReport, incidentsCsv, recoveryAnalytics } from "../services/recovery/analytics.js";
+import { briefComparison, earlyWarningReport, incidentsCsv, recoveryAnalytics } from "../services/recovery/analytics.js";
 import { computeBaselines } from "../services/incidents/baselines.js";
 import { commandKeyHandovers, commandPublicKey, keyFingerprint, rotateCommandKey } from "../services/recovery/signing.js";
 
@@ -287,6 +287,14 @@ router.get("/reports/early-warning", async (req, res) => {
     res.json(await earlyWarningReport(reportDays(req.query.days)));
   } catch (err) {
     fail(res, err, "Early-warning report");
+  }
+});
+
+router.get("/reports/briefs", async (req, res) => {
+  try {
+    res.json(await briefComparison(reportDays(req.query.days)));
+  } catch (err) {
+    fail(res, err, "Brief comparison");
   }
 });
 

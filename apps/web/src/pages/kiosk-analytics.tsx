@@ -5,7 +5,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { BarChart3, Download, Radar, Repeat } from "lucide-react";
+import { BarChart3, Compass, Download, Radar, Repeat } from "lucide-react";
 import AdaptiveLayout from "@/components/adaptive-layout";
 import { useToast } from "@/hooks/use-toast";
 import { authenticatedRequest, authManager } from "@/lib/auth";
@@ -48,6 +48,25 @@ interface EarlyWarningReport {
     verdict: "meets_d5" | "below_d5" | "not_enough_data";
   }>;
   coverage: Array<{ type: string; incidents: number; warned: number }>;
+}
+
+interface BriefArm {
+  arm: "ai" | "rules";
+  incidents: number;
+  sources: Record<string, number>;
+  ai_failures: number;
+  dropped_claims: number;
+  feedback: Record<string, number>;
+  rated: number;
+  helpful_share: number | null;
+  first_action_min: { median: number | null; with_action: number };
+  tokens_per_ai_brief: number | null;
+}
+interface BriefReport {
+  share: string;
+  ai_providers: string | null;
+  arms: BriefArm[];
+  note: string;
 }
 
 const SIGNAL_LABEL: Record<string, string> = {
@@ -114,6 +133,11 @@ export default function KioskAnalyticsPage() {
   const early = useQuery<EarlyWarningReport>({
     queryKey: ["/api/recovery/reports/early-warning", days],
     queryFn: () => authenticatedRequest("GET", `/api/recovery/reports/early-warning?days=${days}`),
+  });
+
+  const briefs = useQuery<BriefReport>({
+    queryKey: ["/api/recovery/reports/briefs", days],
+    queryFn: () => authenticatedRequest("GET", `/api/recovery/reports/briefs?days=${days}`),
   });
 
   const exportCsv = async () => {
@@ -325,6 +349,62 @@ export default function KioskAnalyticsPage() {
                 Warned beforehand:{" "}
                 {early.data!.coverage.map((c) => `${c.type.replace(/_/g, " ")} ${c.warned} of ${c.incidents}`).join(" · ")}.
               </p>
+            )}
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2">
+              <Compass className="h-5 w-5" /> Incident briefs: rules vs AI (T27)
+            </CardTitle>
+            <CardDescription>
+              {briefs.data?.ai_providers
+                ? `AI rewrite on (${briefs.data.ai_providers}) for a share of ${briefs.data.share} of incidents; the rest get the rules brief.`
+                : "AI rewrite is off: every brief comes from the rules. Set STACKLENS_BRIEF_AI (and STACKLENS_BRIEF_AI_SHARE to split incidents) to compare."}{" "}
+              Operators rate briefs on the incident panel.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            {!briefs.data ? (
+              <p className="text-sm text-muted-foreground">Loading…</p>
+            ) : (
+              <>
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead></TableHead>
+                      {briefs.data.arms.map((a) => (
+                        <TableHead key={a.arm} className="text-right">
+                          {a.arm === "ai" ? "AI arm" : "Rules arm"}
+                        </TableHead>
+                      ))}
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {[
+                      ["Incidents with a brief", (a: BriefArm) => a.incidents],
+                      ["Written by", (a: BriefArm) => Object.entries(a.sources).map(([k, n]) => `${k} ${n}`).join(", ") || "–"],
+                      ["AI rewrite failed (rules used)", (a: BriefArm) => a.ai_failures],
+                      ["Uncited claims dropped", (a: BriefArm) => a.dropped_claims],
+                      ["Ratings: helpful / wrong cause / unsafe / not useful", (a: BriefArm) => `${a.feedback.helpful} / ${a.feedback.wrong_cause} / ${a.feedback.unsafe_next_step} / ${a.feedback.not_useful}`],
+                      ["Rated helpful", (a: BriefArm) => (a.helpful_share === null ? "–" : `${Math.round(a.helpful_share * 100)}% of ${a.rated}`)],
+                      ["Median time to first operator action", (a: BriefArm) => (a.first_action_min.median === null ? "–" : `${a.first_action_min.median} min (${a.first_action_min.with_action})`)],
+                      ["Tokens per AI brief", (a: BriefArm) => a.tokens_per_ai_brief ?? "–"],
+                    ].map(([label, f]) => (
+                      <TableRow key={label as string}>
+                        <TableCell>{label as string}</TableCell>
+                        {briefs.data!.arms.map((a) => (
+                          <TableCell key={a.arm} className="text-right tabular-nums">
+                            {String((f as (a: BriefArm) => unknown)(a))}
+                          </TableCell>
+                        ))}
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+                <p className="mt-2 text-xs text-muted-foreground">{briefs.data.note}</p>
+              </>
             )}
           </CardContent>
         </Card>

@@ -220,3 +220,60 @@ export async function incidentsCsv(days: number): Promise<string> {
   );
   return [CSV_COLUMNS.join(","), ...r.rows.map((row) => CSV_COLUMNS.map((c) => cell(row[c])).join(","))].join("\r\n") + "\r\n";
 }
+
+// ---------- incident briefs: rules vs AI (T27) ----------
+
+const FIRST_ACTION_KINDS = ["diagnostics_requested", "approved", "approval_rejected", "outcome_recorded", "return_to_service_requested", "hold_released"];
+export const BRIEF_RATINGS = ["helpful", "wrong_cause", "unsafe_next_step", "not_useful"] as const;
+
+/**
+ * Compares incidents whose brief came from the rules with those the AI rewrote: operator feedback,
+ * time to the first operator action, and AI failures. STACKLENS_BRIEF_AI_SHARE splits incidents
+ * between the two arms; the comparison needs real operators working real or injected faults.
+ */
+export async function briefComparison(days: number) {
+  const r = await pool.query(
+    `SELECT i.id, i.opened_at, COALESCE(i.brief->>'arm', 'rules') AS arm, i.brief->>'source' AS source,
+            (i.brief->>'ai_error') IS NOT NULL AS ai_failed, COALESCE((i.brief->>'dropped_claims')::int, 0) AS dropped,
+            COALESCE((i.brief->'ai_usage'->>'input_tokens')::int, 0) + COALESCE((i.brief->'ai_usage'->>'output_tokens')::int, 0) AS tokens,
+            (SELECT MIN(t.at) FROM incident_timeline t WHERE t.incident_id = i.id AND t.kind = ANY($2::text[])
+                AND (t.kind <> 'diagnostics_requested' OR t.detail->>'by' IS NOT NULL)) AS first_action_at
+       FROM incidents i
+      WHERE i.brief IS NOT NULL AND i.opened_at > NOW() - make_interval(days => $1) AND NOT i.occurred_offline`,
+    [days, FIRST_ACTION_KINDS],
+  );
+  const fb = await pool.query(
+    `SELECT COALESCE(f.brief_arm, 'rules') AS arm, f.rating, COUNT(*)::int AS n
+       FROM brief_feedback f WHERE f.created_at > NOW() - make_interval(days => $1) GROUP BY 1, 2`,
+    [days],
+  );
+  const arms = ["ai", "rules"].map((arm) => {
+    const rows = r.rows.filter((x) => x.arm === arm);
+    const mins = rows.filter((x) => x.first_action_at).map((x) => (new Date(x.first_action_at).getTime() - new Date(x.opened_at).getTime()) / 60000);
+    const ratings = Object.fromEntries(BRIEF_RATINGS.map((k) => [k, fb.rows.find((f) => f.arm === arm && f.rating === k)?.n ?? 0]));
+    const rated = Object.values(ratings).reduce((a: number, b: any) => a + Number(b), 0) as number;
+    const sources: Record<string, number> = {};
+    for (const x of rows) sources[x.source ?? "unknown"] = (sources[x.source ?? "unknown"] ?? 0) + 1;
+    const tokens = rows.map((x) => Number(x.tokens)).filter((t) => t > 0);
+    return {
+      arm,
+      incidents: rows.length,
+      sources,
+      ai_failures: rows.filter((x) => x.ai_failed).length,
+      dropped_claims: rows.reduce((a, x) => a + Number(x.dropped), 0),
+      feedback: ratings,
+      rated,
+      helpful_share: rated ? Math.round((Number(ratings.helpful) / rated) * 1000) / 1000 : null,
+      first_action_min: { median: round1(quantile(mins, 0.5)), with_action: mins.length },
+      tokens_per_ai_brief: tokens.length ? Math.round(tokens.reduce((a, b) => a + b, 0) / tokens.length) : null,
+    };
+  });
+  return {
+    days,
+    generated_at: new Date().toISOString(),
+    share: process.env.STACKLENS_BRIEF_AI_SHARE ?? "1",
+    ai_providers: process.env.STACKLENS_BRIEF_AI || null,
+    arms,
+    note: "Time to first action runs from the incident opening to the first thing an operator did on it (diagnostics, approval, outcome, return to service, hold release).",
+  };
+}

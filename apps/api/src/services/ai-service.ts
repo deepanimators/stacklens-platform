@@ -154,9 +154,11 @@ export class AIService {
       this.providers.push(new AnthropicProvider(process.env.ANTHROPIC_API_KEY));
     }
 
-    // 3.5. Kimi 2.5 (Major Fallback)
-    // Using hardcoded key as requested for fallback
-    this.providers.push(new KimiProvider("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"));
+    // 3.5. Kimi 2.5 - only when a key is configured. (A hardcoded key used to sit here and sent
+    // prompts to this provider by default; it was removed and must be revoked with the provider.)
+    if (process.env.KIMI_API_KEY) {
+      this.providers.push(new KimiProvider(process.env.KIMI_API_KEY));
+    }
 
     // 4. OpenRouter (Quaternary)
     if (process.env.OPENROUTER_API_KEY) {

@@ -505,8 +505,25 @@ The phase 2 RCA check now checks the brief.
 Not done yet:
 - **The POC run itself:** three kiosks, at least 10 injections per scenario per kiosk, recovery live only if the Stage B gate passed, then the validation report. It needs the POC kiosks (Q2, Q3).
 - **Manual MTTR baseline (Q4):** without it, MTTR can't be compared with manual recovery.
-- **T27 with people:** the automated checks prove the brief's structure, citations and redaction. The comparison with operators (time to the right next step, diagnosis accuracy) needs real operators working the scenarios.
-- **The AI rewrite with a real provider:** tested only with a canned answer. The platform's Anthropic provider still names a retired model, so pick and test a provider before setting `STACKLENS_BRIEF_AI`.
+- **T27 with people:** the tooling is built (see "AI brief on Claude" below), but the comparison needs real operators working the scenarios with the incidents split between the two arms.
+- **The AI brief against the real Claude API:** tested against a local stand-in of the Messages API; it needs an `ANTHROPIC_API_KEY` and a first run to confirm the real responses.
+
+**AI brief on Claude (3 Dec 2026).** Option 1 of the AI review:
+- **The brief's rewrite has its own Claude integration** (`services/incidents/brief-claude.ts`):
+  - Claude Opus 5.5 at medium effort;
+  - a fixed, cached system prompt with the citation rules;
+  - structured output, so Claude must answer in the brief's JSON shape;
+  - refusal fallbacks (`fallbacks: "default"`);
+  - any failure (refusal, error, rejected or missing key, timeout) falls back to the rules brief, with the reason shown;
+  - uncited claims are still dropped, and the text is redacted again.
+- **The comparison for T27:**
+  - `STACKLENS_BRIEF_AI_SHARE` splits incidents between the AI and rules arms by incident id, so rebuilds stay in their arm;
+  - operators rate each brief (helpful, wrong cause, next step unsafe, not useful);
+  - Kiosk analytics compares the two arms: ratings, median time to the first operator action, AI failures, dropped claims and tokens per AI brief.
+- **The platform's Anthropic provider** now uses Claude Opus 5.5 (it named a retired model), reads the answer from the text blocks (it broke on thinking blocks), and has refusal fallbacks.
+- **The hardcoded NVIDIA key is removed:** the Kimi provider is used only with `KIMI_API_KEY`. The key is still in Git history and must be revoked with the provider.
+- **Data leaving StackLens:** with `ANTHROPIC_API_KEY` set, the platform's existing error analysis also calls Claude, with error text it doesn't redact (log lines from uploads and the POS API). The customer's agreement (Q11) should cover both uses.
+- **Tests:** 30 of 30 checks against the stand-in, covering the request shape, the arms, the failure fallbacks, feedback and the report.
 - **Knowledge-base suggestions:** the brief no longer runs the platform's knowledge-base suggestor, so kiosk incidents lose those suggestions. Adding them back as cited evidence for app errors is optional.
 - **Screen state and version on the customer's app:** depends on Q12.
 

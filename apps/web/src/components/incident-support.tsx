@@ -35,7 +35,15 @@ export interface IncidentBrief {
   runbook: { incident_type: string; version: number; title: string } | null;
   evidence: BriefEvidence[];
   ai_error?: string;
+  arm?: "ai" | "rules";
 }
+
+const RATING_LABEL: Record<string, string> = {
+  helpful: "Helpful",
+  wrong_cause: "Wrong cause",
+  unsafe_next_step: "Next step unsafe",
+  not_useful: "Not useful",
+};
 
 export interface SupportSnapshot {
   scope: "kiosk" | "store";
@@ -118,15 +126,24 @@ function Cites({ ids, onPick }: { ids: string[]; onPick: (id: string) => void })
 
 // ---------- the brief ----------
 
-export function BriefSection({ incidentId, brief, status, legacyRca, resolved }: {
+export function BriefSection({ incidentId, brief, status, legacyRca, resolved, myRating }: {
   incidentId: number;
   brief: IncidentBrief | null;
   status: string;
   legacyRca: Record<string, any> | null;
   resolved: boolean;
+  myRating?: string | null;
 }) {
   const { toast } = useToast();
   const queryClient = useQueryClient();
+  const rate = useMutation({
+    mutationFn: (rating: string) => authenticatedRequest("POST", `/api/incidents/${incidentId}/brief-feedback`, { rating }),
+    onSuccess: () => {
+      toast({ title: "Thanks: feedback saved", description: "It's counted in the rules-vs-AI comparison on Kiosk analytics." });
+      queryClient.invalidateQueries({ queryKey: ["/api/incidents", incidentId] });
+    },
+    onError: (e: Error) => toast({ title: "Feedback not saved", description: e.message, variant: "destructive" }),
+  });
   const [picked, setPicked] = useState<string | null>(null);
   const [showEvidence, setShowEvidence] = useState(false);
   const regenerate = useMutation({
@@ -259,8 +276,23 @@ export function BriefSection({ incidentId, brief, status, legacyRca, resolved }:
         {brief.source === "rules" ? "Built by StackLens rules from the evidence above" : `Written by ${brief.source} from the evidence above`}
         {brief.runbook ? `, with runbook "${brief.runbook.title}" v${brief.runbook.version}` : ""} · {ago(brief.generated_at)}.
         {brief.dropped_claims > 0 && ` ${brief.dropped_claims} claim(s) without evidence were left out.`}
-        {brief.ai_error && " The AI rewrite failed, so this is the rules version."} It never starts, approves or blocks an action.
+        {brief.ai_error && ` The AI rewrite failed (${brief.ai_error}), so this is the rules version.`} It never starts, approves or blocks an action.
       </p>
+      <div className="flex flex-wrap items-center gap-2 text-xs">
+        <span className="text-muted-foreground">Was this brief useful?</span>
+        {Object.entries(RATING_LABEL).map(([k, label]) => (
+          <Button
+            key={k}
+            size="sm"
+            variant={myRating === k ? "default" : "outline"}
+            className="h-7 px-2 text-xs"
+            disabled={rate.isPending}
+            onClick={() => rate.mutate(k)}
+          >
+            {label}
+          </Button>
+        ))}
+      </div>
     </section>
   );
 }
@@ -424,7 +456,8 @@ export function SupportSection({ incidentId, support, resolved }: { incidentId: 
 /** One diagnostics result, as collected by the agent's read-only checks. */
 export function DiagnosticsPanel({ d, requestedBy }: { d: Record<string, any>; requestedBy: string | null }) {
   const [showLog, setShowLog] = useState(false);
-  const logLines: string[] = d?.log?.lines ?? [];
+  // The agent sends the lines oldest first; show the newest at the top, where they're seen first.
+  const logLines: string[] = [...(d?.log?.lines ?? [])].reverse();
   return (
     <div className="space-y-2 rounded-md border p-3 text-sm">
           <p className="text-xs text-muted-foreground">
@@ -471,7 +504,7 @@ export function DiagnosticsPanel({ d, requestedBy }: { d: Record<string, any>; r
             <Collapsible open={showLog} onOpenChange={setShowLog}>
               <CollapsibleTrigger className="flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground">
                 <ChevronDown className={`h-3.5 w-3.5 transition-transform ${showLog ? "" : "-rotate-90"}`} />
-                Last {logLines.length} log lines (card and personal data removed on the kiosk){d.log?.truncated ? ", shortened" : ""}
+                Last {logLines.length} log lines, newest first (card and personal data removed on the kiosk){d.log?.truncated ? ", shortened" : ""}
               </CollapsibleTrigger>
               <CollapsibleContent>
                 <ul className="mt-2 max-h-64 space-y-0.5 overflow-y-auto rounded bg-muted p-2 font-mono text-[11px]">

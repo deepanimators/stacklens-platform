@@ -106,6 +106,7 @@ interface IncidentDetail {
     outcome: string | null;
     outcome_at: string | null;
     outcome_by: string | null;
+    my_brief_rating: string | null;
   };
   support: SupportSnapshot | null;
   children: IncidentRow[];
@@ -509,7 +510,7 @@ function IncidentSheet({ id, onClose }: { id: number | null; onClose: () => void
               </div>
             )}
 
-            <BriefSection incidentId={inc.id} brief={inc.brief} status={inc.brief_status} legacyRca={inc.rca} resolved={!!inc.resolved_at} />
+            <BriefSection incidentId={inc.id} brief={inc.brief} status={inc.brief_status} legacyRca={inc.rca} resolved={!!inc.resolved_at} myRating={inc.my_brief_rating} />
 
             <SupportSection incidentId={inc.id} support={data!.support} resolved={!!inc.resolved_at} />
 

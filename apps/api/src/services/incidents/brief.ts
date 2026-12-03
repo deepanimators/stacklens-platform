@@ -4,6 +4,7 @@ import { pool } from "../../database/db.js";
 import { aiService } from "../ai-service.js";
 import { redactText } from "../redact.js";
 import { addTimeline } from "./incident-service.js";
+import { claudeBrief, claudeConfigured } from "./brief-claude.js";
 
 /**
  * The AI incident brief (plan §6 phase 4). It replaces the phase 2 RCA suggestion.
@@ -46,6 +47,9 @@ export interface Brief {
   runbook: { incident_type: string; version: number; title: string } | null;
   evidence: Evidence[];
   ai_error?: string;
+  /** Which arm of the rules-vs-AI comparison this incident is in (T27). */
+  arm?: "ai" | "rules";
+  ai_usage?: { input_tokens: number; output_tokens: number; cache_read_input_tokens: number | null };
 }
 
 const DIAGNOSTICS_FRESH_MIN = 15;
@@ -418,7 +422,25 @@ function rulesBrief(ctx: Context): Omit<Brief, "version" | "source" | "generated
 // ---------- the optional AI rewrite ----------
 
 function briefProviders(): string[] {
-  return (process.env.STACKLENS_BRIEF_AI || "").split(",").map((p) => p.trim()).filter(Boolean);
+  return (process.env.STACKLENS_BRIEF_AI || "").split(",").map((p) => p.trim().toLowerCase()).filter(Boolean);
+}
+
+/**
+ * The rules-vs-AI comparison (T27): STACKLENS_BRIEF_AI_SHARE (0 to 1, default 1) is the share of
+ * incidents whose brief the AI rewrites. The arm comes from the incident id, so rebuilds of one
+ * incident's brief always stay in the same arm.
+ */
+function aiArm(incidentId: number): boolean {
+  const raw = Number(process.env.STACKLENS_BRIEF_AI_SHARE ?? 1);
+  const share = Number.isFinite(raw) ? Math.min(Math.max(raw, 0), 1) : 1;
+  if (share >= 1) return true;
+  if (share <= 0) return false;
+  const h = ((incidentId * 2654435761) >>> 0) / 4294967296; // spreads consecutive ids evenly
+  return h < share;
+}
+
+function evidenceText(ctx: Context): string {
+  return ctx.evidence.map((e) => `${e.id} [${e.kind}${e.at ? `, ${e.at}` : ""}] ${e.text}`).join("\n");
 }
 
 function prompt(ctx: Context, draft: ReturnType<typeof rulesBrief>): string {
@@ -439,12 +461,18 @@ function prompt(ctx: Context, draft: ReturnType<typeof rulesBrief>): string {
   ].join("\n");
 }
 
-async function askModel(ctx: Context, draft: ReturnType<typeof rulesBrief>): Promise<{ provider: string; data: any } | null> {
+async function askModel(ctx: Context, draft: ReturnType<typeof rulesBrief>): Promise<{ provider: string; data: any; usage?: Brief["ai_usage"] } | null> {
   // Test-only hook: a file with a canned model answer, to check the citation filter. Never set in production.
   const fake = process.env.STACKLENS_BRIEF_FAKE_LLM;
   if (fake) return { provider: "test-fake", data: JSON.parse(readFileSync(fake, "utf8")) };
   const providers = briefProviders();
   if (providers.length === 0) return null;
+  // Claude gets its own integration: a fixed system prompt, structured output and refusal fallbacks.
+  if (providers[0] === "anthropic" || providers[0] === "claude") {
+    if (!claudeConfigured()) throw new Error("Claude is named in STACKLENS_BRIEF_AI but ANTHROPIC_API_KEY isn't set");
+    const r = await claudeBrief(evidenceText(ctx), draft);
+    return { provider: r.provider, data: r.data, usage: r.usage };
+  }
   const p = aiService.generateJson(prompt(ctx, draft), providers);
   return await Promise.race([
     p,
@@ -512,16 +540,19 @@ export async function buildBrief(incidentId: number): Promise<Brief | null> {
   draft.next_check = clean(draft.next_check) as Brief["next_check"];
   draft.alternatives = draft.alternatives.map((a) => clean(a) as Claim).filter((a) => a.evidence.length > 0);
 
+  const useAi = (briefProviders().length > 0 || !!process.env.STACKLENS_BRIEF_FAKE_LLM) && aiArm(incidentId);
+  const arm: "ai" | "rules" = useAi ? "ai" : "rules";
+  if (!useAi) return { ...base, source: "rules", arm, ...draft, dropped_claims: 0 };
   try {
     const answer = await askModel(ctx, draft);
     if (answer) {
       const { brief, dropped } = merge(draft, answer.data, valid);
-      return { ...base, source: answer.provider, ...brief, dropped_claims: dropped };
+      return { ...base, source: answer.provider, arm, ...brief, dropped_claims: dropped, ...(answer.usage ? { ai_usage: answer.usage } : {}) };
     }
   } catch (err) {
-    return { ...base, source: "rules", ...draft, dropped_claims: 0, ai_error: String((err as Error)?.message ?? err).slice(0, 200) };
+    return { ...base, source: "rules", arm, ...draft, dropped_claims: 0, ai_error: String((err as Error)?.message ?? err).slice(0, 200) };
   }
-  return { ...base, source: "rules", ...draft, dropped_claims: 0 };
+  return { ...base, source: "rules", arm, ...draft, dropped_claims: 0 };
 }
 
 export async function runNextBrief(): Promise<boolean> {
@@ -577,7 +608,11 @@ export function startBriefWorker() {
   started = true;
   if (process.env.STACKLENS_BRIEF_FAKE_LLM) console.warn("⚠️ [Brief] STACKLENS_BRIEF_FAKE_LLM is set: briefs use a canned test answer");
   const providers = briefProviders();
-  console.log(providers.length ? `🧭 [Brief] AI rewrite on, providers: ${providers.join(", ")}` : "🧭 [Brief] Rules-only briefs (set STACKLENS_BRIEF_AI to let an AI provider rewrite them)");
+  const share = process.env.STACKLENS_BRIEF_AI_SHARE ?? "1";
+  if (!providers.length) console.log("🧭 [Brief] Rules-only briefs (set STACKLENS_BRIEF_AI to let an AI provider rewrite them)");
+  else if ((providers[0] === "anthropic" || providers[0] === "claude") && !claudeConfigured())
+    console.warn("⚠️ [Brief] STACKLENS_BRIEF_AI names Claude but ANTHROPIC_API_KEY isn't set: briefs stay rules-only");
+  else console.log(`🧭 [Brief] AI rewrite on (${providers.join(", ")}), share of incidents: ${share}`);
   let busy = false;
   setInterval(async () => {
     if (busy) return;
