@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mock payment service</title>
+<style>
+  :root { --bg: #f6f7f9; --card: #fff; --text: #111827; --muted: #6b7280; --line: #e5e7eb; --ok: #047857; --ok-bg: #d1fae5;
+          --warn: #92400e; --warn-bg: #fef3c7; --bad: #991b1b; --bad-bg: #fee2e2; --accent: #2563eb; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #0f1115; --card: #181b21; --text: #e5e7eb; --muted: #9ca3af; --line: #2a2f38; --ok: #6ee7b7; --ok-bg: #064e3b;
+            --warn: #fcd34d; --warn-bg: #451a03; --bad: #fca5a5; --bad-bg: #450a0a; --accent: #60a5fa; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; background: var(--bg); color: var(--text); }
+  header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px; padding: 16px 20px; border-bottom: 1px solid var(--line); background: var(--card); }
+  h1 { font-size: 18px; margin: 0; } h2 { font-size: 15px; margin: 0 0 8px; }
+  main { max-width: 1100px; margin: 0 auto; padding: 16px 20px 40px; display: grid; gap: 16px; }
+  .muted { color: var(--muted); } .small { font-size: 12px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+  .grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); }
+  .pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+  .ok { background: var(--ok-bg); color: var(--ok); } .warn { background: var(--warn-bg); color: var(--warn); } .bad { background: var(--bad-bg); color: var(--bad); }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 6px 8px; border-top: 1px solid var(--line); } th { color: var(--muted); font-weight: 500; border-top: 0; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  button { font: inherit; padding: 4px 10px; border-radius: 6px; border: 1px solid var(--line); background: var(--card); color: var(--text); cursor: pointer; }
+  button:hover { border-color: var(--accent); } button:disabled { opacity: .5; cursor: default; }
+  .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .switch { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 0; border-top: 1px solid var(--line); }
+  .switch:first-of-type { border-top: 0; }
+  input[type=number] { width: 90px; font: inherit; padding: 3px 6px; border-radius: 6px; border: 1px solid var(--line); background: var(--card); color: var(--text); }
+  .err { color: var(--bad); font-size: 13px; }
+  .lock { margin: 6px 0 10px; }
+  code { font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Mock payment service</h1>
+    <div class="muted small">Stands in for the payment terminal or backend (POC decision D8). Holds no card data: only ids, amounts and times.</div>
+  </div>
+  <div class="row small"><span id="conn" class="pill warn">connecting…</span><span id="updated" class="muted"></span>
+    <button id="pause" type="button">Pause</button></div>
+</header>
+<main>
+  <div id="error" class="err" hidden></div>
+
+  <section>
+    <h2>Kiosks</h2>
+    <p class="muted small" style="margin-top:-4px">The maintenance lock blocks new payments while StackLens recovers a kiosk. Only its owner can release it, so there's no release button here: use Return to service in StackLens.</p>
+    <div id="kiosks" class="grid"><div class="card muted">No kiosks have used the service yet.</div></div>
+  </section>
+
+  <section class="card">
+    <h2>Fault switches</h2>
+    <p class="muted small" style="margin:-4px 0 6px">For safety tests (T6, T24). They affect the kiosk and the agent, not this page, and a restart of the service clears them.</p>
+    <div class="switch"><div><strong>Unreachable</strong><div class="muted small">Every payment and lock request fails, as if the backend were down (T6)</div></div><button data-fault="unreachable" type="button">Turn on</button></div>
+    <div class="switch"><div><strong>Drop the lock reply</strong><div class="muted small">The lock is applied but the reply is lost; the agent must read it back (T24)</div></div><button data-fault="drop_lock_response" type="button">Turn on</button></div>
+    <div class="switch"><div><strong>Lock read-back unavailable</strong><div class="muted small">Reading the lock fails, so the agent can't confirm it and must not act (T24)</div></div><button data-fault="readback_unavailable" type="button">Turn on</button></div>
+    <div class="switch"><div><strong>Slow replies</strong><div class="muted small">Delay every request by this many milliseconds</div></div>
+      <div class="row"><input id="slow" type="number" min="0" step="250" value="0" aria-label="Delay in milliseconds"><button id="slowSet" type="button">Set</button></div></div>
+    <div class="row" style="margin-top:8px"><button id="clear" type="button">Clear all faults</button><span id="faultMsg" class="err"></span></div>
+  </section>
+
+  <section class="card">
+    <h2>Recent transactions</h2>
+    <table>
+      <thead><tr><th>Started</th><th>Kiosk</th><th class="num">Amount</th><th>Status</th><th class="num">Took</th><th class="small">Id</th></tr></thead>
+      <tbody id="tx"><tr><td colspan="6" class="muted">None yet.</td></tr></tbody>
+    </table>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+let paused = false;
+let faults = {};
+let lastJson = "";
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const money = (c) => (Number(c) / 100).toFixed(2);
+const clock = (iso) => (iso ? new Date(iso).toLocaleTimeString() : "–");
+const ago = (iso) => { const s = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 1000)); return s < 90 ? `${s} s` : `${Math.round(s / 60)} min`; };
+const STATUS = { open: "warn", completed: "ok", aborted: "bad", timed_out: "bad" };
+
+async function post(url, body) {
+  const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body ?? {}) });
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `HTTP ${r.status}`);
+  return r.json();
+}
+
+function render(data) {
+  faults = data.faults || {};
+  const tx = Object.values(data.transactions || {}).sort((a, b) => Date.parse(b.started_at) - Date.parse(a.started_at));
+  const kiosks = Array.from(new Set([...tx.map((t) => t.kiosk), ...Object.keys(data.locks || {})])).sort();
+
+  $("kiosks").innerHTML = kiosks.length ? kiosks.map((k) => {
+    const lock = data.locks[k];
+    const open = tx.filter((t) => t.kiosk === k && t.status === "open");
+    const last = tx.find((t) => t.kiosk === k);
+    const state = open.length ? `<span class="pill warn">payment in progress</span>` : `<span class="pill ok">idle</span>`;
+    const lockHtml = lock
+      ? `<div class="lock"><span class="pill bad">locked</span> by <code>${esc(lock.owner_tag)}</code> for <span data-since="${esc(lock.acquired_at)}">${ago(lock.acquired_at)}</span><div class="muted small">New payments are refused until the owner releases it.</div></div>`
+      : `<div class="lock"><span class="pill ok">no lock</span> <span class="muted small">payments allowed</span></div>`;
+    const openHtml = open.map((t) => `<div class="row small" style="margin:4px 0">
+        <span>${money(t.amount_cents)} since ${clock(t.started_at)} (<span data-since="${esc(t.started_at)}">${ago(t.started_at)}</span>)${t.timeout_at ? `, times out ${clock(t.timeout_at)}` : ""}</span>
+        <button data-act="complete" data-id="${esc(t.id)}" type="button">Complete</button>
+        <button data-act="abort" data-id="${esc(t.id)}" type="button">Abort</button></div>`).join("");
+    return `<div class="card"><div class="row" style="justify-content:space-between"><strong>${esc(k)}</strong>${state}</div>
+      ${lockHtml}${openHtml || `<div class="muted small">No open payment.${last ? ` Last: ${money(last.amount_cents)}, ${esc(last.status.replace("_", " "))} at ${clock(last.ended_at || last.started_at)}.` : ""}</div>`}</div>`;
+  }).join("") : `<div class="card muted">No kiosks have used the service yet.</div>`;
+
+  $("tx").innerHTML = tx.length ? tx.slice(0, 20).map((t) => `<tr>
+      <td>${clock(t.started_at)}</td><td>${esc(t.kiosk)}</td><td class="num">${money(t.amount_cents)}</td>
+      <td><span class="pill ${STATUS[t.status] || ""}">${esc(t.status.replace("_", " "))}</span></td>
+      <td class="num">${t.ended_at ? `${((Date.parse(t.ended_at) - Date.parse(t.started_at)) / 1000).toFixed(1)} s` : "–"}</td>
+      <td class="muted small"><code>${esc(t.id.slice(0, 8))}</code></td></tr>`).join("") : `<tr><td colspan="6" class="muted">None yet.</td></tr>`;
+
+  for (const b of document.querySelectorAll("[data-fault]")) {
+    const on = !!faults[b.dataset.fault];
+    b.textContent = on ? "Turn off" : "Turn on";
+    b.className = on ? "pill bad" : "";
+  }
+  if (document.activeElement !== $("slow")) $("slow").value = faults.slow_ms || 0;
+  const active = Object.entries(faults).filter(([k, v]) => v && k !== "slow_ms").map(([k]) => k.replace(/_/g, " "));
+  if (faults.slow_ms) active.push(`slow ${faults.slow_ms} ms`);
+  $("conn").className = `pill ${active.length ? "bad" : "ok"}`;
+  $("conn").textContent = active.length ? `faults on: ${active.join(", ")}` : "running, no faults";
+}
+
+async function refresh() {
+  if (paused) return;
+  try {
+    const r = await fetch("/_admin/state", { cache: "no-store" });
+    if (r.status === 401) throw new Error("This service runs with MOCK_PAYMENT_TOKEN, so the page can't read its state. Run it without a token to use this page.");
+    if (!r.ok) throw new Error(`State request failed (HTTP ${r.status})`);
+    const text = await r.text();
+    // Rebuild only when the data changed, so buttons aren't replaced under the pointer; timers tick in place.
+    if (text !== lastJson) {
+      lastJson = text;
+      render(JSON.parse(text));
+    }
+    for (const el of document.querySelectorAll("[data-since]")) el.textContent = ago(el.dataset.since);
+    $("error").hidden = true;
+    $("updated").textContent = `updated ${new Date().toLocaleTimeString()}`;
+  } catch (e) {
+    $("error").textContent = e.message;
+    $("error").hidden = false;
+    $("conn").className = "pill bad";
+    $("conn").textContent = "can't reach the service";
+  }
+}
+
+document.addEventListener("click", async (ev) => {
+  const b = ev.target.closest("button");
+  if (!b) return;
+  $("faultMsg").textContent = "";
+  try {
+    if (b.dataset.fault) await post("/_admin/faults", { [b.dataset.fault]: !faults[b.dataset.fault] });
+    else if (b.id === "slowSet") await post("/_admin/faults", { slow_ms: Math.max(0, Number($("slow").value) || 0) });
+    else if (b.id === "clear") await post("/_admin/reset");
+    else if (b.dataset.act) await post(`/v1/payments/${encodeURIComponent(b.dataset.id)}/${b.dataset.act}`);
+    else if (b.id === "pause") { paused = !paused; b.textContent = paused ? "Resume" : "Pause"; if (!paused) refresh(); return; }
+    else return;
+    lastJson = "";
+    refresh();
+  } catch (e) {
+    $("faultMsg").textContent = `Not done: ${e.message}`;
+  }
+});
+
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>

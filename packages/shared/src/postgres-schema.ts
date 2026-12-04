@@ -1,4 +1,4 @@
-import { pgTable, serial, text, integer, boolean, timestamp, jsonb, real, doublePrecision } from "drizzle-orm/pg-core";
+import { pgTable, serial, bigserial, bigint, uuid, text, integer, boolean, timestamp, jsonb, real, doublePrecision, index, uniqueIndex } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { createInsertSchema } from "drizzle-zod";
@@ -515,8 +515,17 @@ export const apiCredentials = pgTable("api_credentials", {
     updatedAt: timestamp("updated_at").defaultNow(),
 });
 
+// Kiosk self-healing POC (docs/kiosk-self-healing-poc-plan.md §4).
+// Created at startup by apps/api/src/database/kiosk-schema.ts; keep both in step.
+export const customers = pgTable("customers", {
+    id: serial("id").primaryKey(),
+    name: text("name").notNull().unique(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
+});
+
 export const stores = pgTable("stores", {
     id: serial("id").primaryKey(),
+    customerId: integer("customer_id").references(() => customers.id),
     storeNumber: text("store_number").notNull().unique(),
     storeName: text("store_name"),
     location: text("location"),
@@ -542,10 +551,481 @@ export const kiosks = pgTable("kiosks", {
     osVersion: text("os_version"),
     appVersion: text("app_version"),
     isActive: boolean("is_active").default(true),
-    lastHeartbeat: timestamp("last_heartbeat"),
+    lastHeartbeat: timestamp("last_heartbeat"), // unused; last_seen_at replaces it
     createdAt: timestamp("created_at").defaultNow(),
     updatedAt: timestamp("updated_at").defaultNow(),
+    // Edge agent (kiosk self-healing POC)
+    deviceUid: text("device_uid").unique(),
+    status: text("status").default("unknown"), // online | degraded | offline | unknown
+    statusChangedAt: timestamp("status_changed_at", { withTimezone: true }),
+    lastSeenAt: timestamp("last_seen_at", { withTimezone: true }), // live items only
+    bootId: text("boot_id"),
+    lastLiveSeq: bigint("last_live_seq", { mode: "number" }),
+    clockOffsetMs: integer("clock_offset_ms"),
+    agentVersion: text("agent_version"),
+    hardware: jsonb("hardware"),
+    monitoringProfileId: integer("monitoring_profile_id"),
+    enrolledAt: timestamp("enrolled_at", { withTimezone: true }),
+    paymentState: text("payment_state"),
+    paymentStateSource: text("payment_state_source"),
+    paymentStateAt: timestamp("payment_state_at", { withTimezone: true }),
+    appTransactionState: text("app_transaction_state"),
+    lockState: text("lock_state").default("none"), // none | requested | locked | unknown | release_pending
+    lockOwnerTag: text("lock_owner_tag"),
+    lockCheckedAt: timestamp("lock_checked_at", { withTimezone: true }),
+    maintenanceUntil: timestamp("maintenance_until", { withTimezone: true }),
+    breakerOpenAt: timestamp("breaker_open_at", { withTimezone: true }),
+    breakerReason: text("breaker_reason"),
+    lastValidation: jsonb("last_validation"),
+    lastValidationAt: timestamp("last_validation_at", { withTimezone: true }),
+    // Phase 4: what the kiosk app reports about itself (shown only).
+    screenState: text("screen_state"),
+    screenStateAt: timestamp("screen_state_at", { withTimezone: true }),
+    appVersionAt: timestamp("app_version_at", { withTimezone: true }),
+    // Phase 4 hardening: key rotation.
+    rotateKeyRequested: boolean("rotate_key_requested").notNull().default(false),
+    deviceKeyRotatedAt: timestamp("device_key_rotated_at", { withTimezone: true }),
+    commandKeyFp: text("command_key_fp"),
+    commandKeySeenAt: timestamp("command_key_seen_at", { withTimezone: true }),
 });
+
+export const monitoringProfiles = pgTable("monitoring_profiles", {
+    id: serial("id").primaryKey(),
+    name: text("name").notNull().unique(),
+    intervalSec: integer("interval_sec").notNull().default(15),
+    thresholds: jsonb("thresholds").notNull().default(sql`'{}'::jsonb`),
+    watchedProcesses: jsonb("watched_processes").notNull().default(sql`'[]'::jsonb`),
+    printers: jsonb("printers").notNull().default(sql`'[]'::jsonb`),
+    appHealthUrl: text("app_health_url"),
+    appLogPath: text("app_log_path"),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
+});
+
+export const enrolmentTokens = pgTable("enrolment_tokens", {
+    id: serial("id").primaryKey(),
+    tokenHash: text("token_hash").notNull().unique(),
+    storeId: integer("store_id").notNull().references(() => stores.id),
+    kioskNumber: text("kiosk_number").notNull(),
+    kioskName: text("kiosk_name"),
+    monitoringProfileId: integer("monitoring_profile_id").references(() => monitoringProfiles.id),
+    createdBy: integer("created_by").references(() => users.id),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    usedAt: timestamp("used_at", { withTimezone: true }),
+    kioskId: integer("kiosk_id").references(() => kiosks.id),
+});
+
+export const deviceCredentials = pgTable("device_credentials", {
+    id: serial("id").primaryKey(),
+    kioskId: integer("kiosk_id").notNull().references(() => kiosks.id),
+    keyId: text("key_id").notNull().unique(),
+    keyHash: text("key_hash").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
+    lastUsedAt: timestamp("last_used_at", { withTimezone: true }),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }), // in the future = provisional (rotation)
+    confirmedAt: timestamp("confirmed_at", { withTimezone: true }),
+});
+
+export const telemetrySamples = pgTable("telemetry_samples", {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    kioskId: integer("kiosk_id").notNull().references(() => kiosks.id),
+    eventId: uuid("event_id").notNull().unique(),
+    bootId: text("boot_id").notNull(),
+    seq: bigint("seq", { mode: "number" }).notNull(),
+    observedAt: timestamp("observed_at", { withTimezone: true }).notNull(),
+    receivedAt: timestamp("received_at", { withTimezone: true }).notNull(),
+    delivery: text("delivery").notNull(), // live | replayed
+    cpu: real("cpu"),
+    mem: real("mem"),
+    disk: real("disk"),
+    netOk: boolean("net_ok"),
+    appReady: boolean("app_ready"),
+    appHealthMs: integer("app_health_ms"),
+    paymentState: text("payment_state"),
+    printerState: text("printer_state"),
+    spoolerState: text("spooler_state"),
+    extra: jsonb("extra"),
+}, (t) => ({
+    kioskObservedIdx: index("telemetry_samples_kiosk_observed_idx").on(t.kioskId, t.observedAt),
+}));
+
+export const deviceEvents = pgTable("device_events", {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    kioskId: integer("kiosk_id").notNull().references(() => kiosks.id),
+    eventId: uuid("event_id").notNull().unique(),
+    bootId: text("boot_id").notNull(),
+    seq: bigint("seq", { mode: "number" }).notNull(),
+    observedAt: timestamp("observed_at", { withTimezone: true }).notNull(),
+    receivedAt: timestamp("received_at", { withTimezone: true }).notNull(),
+    delivery: text("delivery").notNull(), // live | replayed
+    type: text("type").notNull(), // heartbeat | app_error | printer_error | network_change | ...
+    severity: text("severity"),
+    payload: jsonb("payload"),
+}, (t) => ({
+    kioskObservedIdx: index("device_events_kiosk_observed_idx").on(t.kioskId, t.observedAt),
+}));
+
+export const processingJobs = pgTable("processing_jobs", {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    eventId: uuid("event_id").notNull(),
+    kioskId: integer("kiosk_id").references(() => kiosks.id),
+    kind: text("kind").notNull(), // telemetry | device_event
+    status: text("status").notNull().default("pending"), // pending | done | failed
+    attempts: integer("attempts").notNull().default(0),
+    lastError: text("last_error"),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow(),
+}, (t) => ({
+    statusIdx: index("processing_jobs_status_idx").on(t.status, t.id),
+}));
+
+export const incidents = pgTable("incidents", {
+    id: serial("id").primaryKey(),
+    scope: text("scope").notNull().default("kiosk"), // kiosk | store
+    kioskId: integer("kiosk_id").references(() => kiosks.id),
+    storeId: integer("store_id").references(() => stores.id),
+    parentIncidentId: integer("parent_incident_id"),
+    ruleId: text("rule_id").notNull(),
+    type: text("type").notNull(),
+    severity: text("severity").notNull(), // critical | high | warning | info
+    status: text("status").notNull(), // correlating | open | resolved
+    source: text("source").notNull().default("agent"),
+    occurredOffline: boolean("occurred_offline").notNull().default(false),
+    title: text("title").notNull(),
+    details: jsonb("details"),
+    dedupKey: text("dedup_key").notNull(),
+    eventCount: integer("event_count").notNull().default(1),
+    openedAt: timestamp("opened_at", { withTimezone: true }).notNull().defaultNow(),
+    alertAfter: timestamp("alert_after", { withTimezone: true }),
+    alertedAt: timestamp("alerted_at", { withTimezone: true }),
+    lastFaultAt: timestamp("last_fault_at", { withTimezone: true }),
+    resolvedAt: timestamp("resolved_at", { withTimezone: true }),
+    resolution: text("resolution"),
+    holdActive: boolean("hold_active").notNull().default(false),
+    holdReleasedBy: integer("hold_released_by").references(() => users.id),
+    holdReleasedAt: timestamp("hold_released_at", { withTimezone: true }),
+    rca: jsonb("rca"),
+    rcaStatus: text("rca_status").notNull().default("pending"),
+    // Phase 4: the AI incident brief (advisory) and the operator's confirmed outcome.
+    brief: jsonb("brief"),
+    briefStatus: text("brief_status").notNull().default("pending"),
+    briefRequestedAt: timestamp("brief_requested_at", { withTimezone: true }),
+    confirmedCause: text("confirmed_cause"),
+    actionTaken: text("action_taken"),
+    outcome: text("outcome"), // fixed | not_fixed | self_resolved | other
+    outcomeBy: integer("outcome_by").references(() => users.id),
+    outcomeAt: timestamp("outcome_at", { withTimezone: true }),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => ({
+    activeDedupIdx: uniqueIndex("incidents_active_dedup_idx").on(t.dedupKey).where(sql`resolved_at IS NULL`),
+    offlineDedupIdx: uniqueIndex("incidents_offline_dedup_idx").on(t.dedupKey).where(sql`occurred_offline`),
+    storeTypeIdx: index("incidents_store_type_idx").on(t.storeId, t.type, t.openedAt),
+    statusIdx: index("incidents_status_idx").on(t.status, t.alertAfter),
+}));
+
+export const incidentTimeline = pgTable("incident_timeline", {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    incidentId: integer("incident_id").notNull().references(() => incidents.id),
+    at: timestamp("at", { withTimezone: true }).notNull().defaultNow(),
+    kind: text("kind").notNull(),
+    detail: jsonb("detail"),
+}, (t) => ({
+    incidentIdx: index("incident_timeline_incident_idx").on(t.incidentId, t.at),
+}));
+
+export const notificationOutbox = pgTable("notification_outbox", {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    incidentId: integer("incident_id").notNull().references(() => incidents.id),
+    channel: text("channel").notNull(), // in_app | pagerduty | jira | slack
+    notificationType: text("notification_type").notNull(), // opened | resolved
+    idempotencyKey: text("idempotency_key").notNull().unique(),
+    status: text("status").notNull().default("pending"), // pending | sending | delivered | failed | dead
+    attempts: integer("attempts").notNull().default(0),
+    ambiguous: boolean("ambiguous").notNull().default(false),
+    providerRef: text("provider_ref"),
+    lastError: text("last_error"),
+    nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true }).notNull().defaultNow(),
+    lastAttemptAt: timestamp("last_attempt_at", { withTimezone: true }),
+    deliveredAt: timestamp("delivered_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => ({
+    dueIdx: index("notification_outbox_due_idx").on(t.status, t.nextAttemptAt),
+}));
+
+export const predictionSignals = pgTable("prediction_signals", {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    kioskId: integer("kiosk_id").notNull().references(() => kiosks.id),
+    signalType: text("signal_type").notNull(),
+    score: real("score"),
+    firedAt: timestamp("fired_at", { withTimezone: true }).notNull(),
+    details: jsonb("details"),
+    matchedIncidentId: integer("matched_incident_id").references(() => incidents.id),
+    leadTimeSec: integer("lead_time_sec"),
+    outcome: text("outcome"), // true_positive | false_positive
+}, (t) => ({
+    kioskIdx: index("prediction_signals_kiosk_idx").on(t.kioskId, t.firedAt),
+}));
+
+export const sourceIdentityMap = pgTable("source_identity_map", {
+    id: serial("id").primaryKey(),
+    sourceType: text("source_type").notNull(), // any | pos_api | log_watcher | upload | simulation
+    externalStore: text("external_store"),
+    externalKiosk: text("external_kiosk"),
+    kioskId: integer("kiosk_id").references(() => kiosks.id),
+    createdBy: integer("created_by").references(() => users.id),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
+});
+
+// Events from inputs that aren't the edge agent (POS API, log watcher, uploads), saved with their
+// processing job in one transaction (plan §3). They can raise alerts but never trigger recovery.
+export const sourceEvents = pgTable("source_events", {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    eventId: uuid("event_id").notNull().unique(),
+    sourceType: text("source_type").notNull(), // pos_api | log_watcher | upload | simulation
+    externalStore: text("external_store"),
+    externalKiosk: text("external_kiosk"),
+    kioskId: integer("kiosk_id").references(() => kiosks.id),
+    storeId: integer("store_id").references(() => stores.id),
+    mapping: text("mapping").notNull(), // mapped | unmapped
+    delivery: text("delivery").notNull(), // current | history
+    type: text("type").notNull(),
+    severity: text("severity"),
+    message: text("message"),
+    observedAt: timestamp("observed_at", { withTimezone: true }).notNull(),
+    receivedAt: timestamp("received_at", { withTimezone: true }).notNull().defaultNow(),
+    payload: jsonb("payload"),
+}, (t) => ({
+    kioskIdx: index("source_events_kiosk_idx").on(t.kioskId, t.receivedAt),
+    receivedIdx: index("source_events_received_idx").on(t.receivedAt),
+}));
+
+// ---------- phase 3: guarded self-healing (plan §3, §4, §5) ----------
+
+export const playbooks = pgTable("playbooks", {
+    id: serial("id").primaryKey(),
+    name: text("name").notNull(),
+    incidentType: text("incident_type").notNull().unique(),
+    scenario: text("scenario"),
+    action: text("action").notNull(), // restart_app | restart_spooler | clear_print_queue | none
+    params: jsonb("params").notNull().default({}),
+    validation: jsonb("validation").notNull().default({}),
+    approvalMode: text("approval_mode").notNull().default("approval"), // auto | approval | never
+    requiresPaymentLock: boolean("requires_payment_lock").notNull().default(true),
+    correlationDelaySec: integer("correlation_delay_sec").notNull().default(90),
+    maxAttempts: integer("max_attempts").notNull().default(1),
+    cooldownSec: integer("cooldown_sec").notNull().default(600),
+    resultTimeoutSec: integer("result_timeout_sec").notNull().default(120),
+    approvalTimeoutMin: integer("approval_timeout_min").notNull().default(15),
+    paymentRetrySec: integer("payment_retry_sec").notNull().default(120),
+    enabled: boolean("enabled").notNull().default(true),
+    dryRun: boolean("dry_run").notNull().default(true),
+    updatedBy: integer("updated_by").references(() => users.id),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const recoveryExecutions = pgTable("recovery_executions", {
+    id: serial("id").primaryKey(),
+    kind: text("kind").notNull().default("playbook"), // playbook | return_to_service
+    incidentId: integer("incident_id").references(() => incidents.id),
+    kioskId: integer("kiosk_id").notNull().references(() => kiosks.id),
+    storeId: integer("store_id").references(() => stores.id),
+    playbookId: integer("playbook_id").references(() => playbooks.id),
+    attempt: integer("attempt"),
+    // pending_approval | queued | running | waiting_payment | recovered | failed | skipped | held | superseded
+    // | cancelled_by_hold | outcome_unknown | recovered_late | failed_late | interrupted | rejected | dry_run | returned
+    status: text("status").notNull(),
+    skipReason: text("skip_reason"),
+    requestedBy: text("requested_by").notNull().default("system"), // system | user
+    requestedByUser: integer("requested_by_user").references(() => users.id),
+    approvedBy: integer("approved_by").references(() => users.id),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    startedAt: timestamp("started_at", { withTimezone: true }),
+    finishedAt: timestamp("finished_at", { withTimezone: true }),
+    paymentWaitStartedAt: timestamp("payment_wait_started_at", { withTimezone: true }),
+    result: text("result"),
+    evidence: jsonb("evidence"),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => ({
+    incidentIdx: index("recovery_executions_incident_idx").on(t.incidentId),
+    kioskIdx: index("recovery_executions_kiosk_idx").on(t.kioskId, t.createdAt),
+}));
+
+export const recoverySteps = pgTable("recovery_steps", {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    executionId: integer("execution_id").notNull().references(() => recoveryExecutions.id),
+    kioskId: integer("kiosk_id").notNull().references(() => kiosks.id),
+    seq: integer("seq").notNull().default(1),
+    action: text("action").notNull(),
+    params: jsonb("params").notNull().default({}),
+    status: text("status").notNull().default("queued"), // queued | sent | claimed | in_flight | done | cancelled | outcome_unknown | expired
+    notBefore: timestamp("not_before", { withTimezone: true }),
+    nonce: text("nonce").unique(),
+    issuedAt: timestamp("issued_at", { withTimezone: true }),
+    expiresAt: timestamp("expires_at", { withTimezone: true }),
+    payload: text("payload"),
+    signature: text("signature"),
+    sentAt: timestamp("sent_at", { withTimezone: true }),
+    claimedAt: timestamp("claimed_at", { withTimezone: true }),
+    lockRequestId: text("lock_request_id"),
+    lockAcquiredAt: timestamp("lock_acquired_at", { withTimezone: true }),
+    lockReleasedAt: timestamp("lock_released_at", { withTimezone: true }),
+    beginCheckedAt: timestamp("begin_checked_at", { withTimezone: true }),
+    beginResult: text("begin_result"),
+    inFlightAt: timestamp("in_flight_at", { withTimezone: true }),
+    goExpiresAt: timestamp("go_expires_at", { withTimezone: true }),
+    paymentCheck: jsonb("payment_check"),
+    precheckResult: jsonb("precheck_result"),
+    resultDeadline: timestamp("result_deadline", { withTimezone: true }),
+    result: text("result"),
+    resultReceivedAt: timestamp("result_received_at", { withTimezone: true }),
+    late: boolean("late").notNull().default(false),
+    output: jsonb("output"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => ({
+    kioskStatusIdx: index("recovery_steps_kiosk_status_idx").on(t.kioskId, t.status),
+    oneInFlightIdx: uniqueIndex("recovery_steps_one_in_flight_idx").on(t.kioskId).where(sql`status = 'in_flight'`),
+}));
+
+export const approvals = pgTable("approvals", {
+    id: serial("id").primaryKey(),
+    executionId: integer("execution_id").notNull().unique().references(() => recoveryExecutions.id),
+    requestedAt: timestamp("requested_at", { withTimezone: true }).notNull().defaultNow(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    context: jsonb("context"),
+    decision: text("decision"), // approved | rejected | expired | superseded
+    decidedBy: integer("decided_by").references(() => users.id),
+    decidedAt: timestamp("decided_at", { withTimezone: true }),
+    reason: text("reason"),
+});
+
+export const serviceReturns = pgTable("service_returns", {
+    id: serial("id").primaryKey(),
+    kioskId: integer("kiosk_id").notNull().references(() => kiosks.id),
+    incidentId: integer("incident_id").references(() => incidents.id),
+    executionId: integer("execution_id").references(() => recoveryExecutions.id),
+    releasedBy: text("released_by").notNull(), // agent | user
+    releasedByUser: integer("released_by_user").references(() => users.id),
+    validationResult: jsonb("validation_result"),
+    validatedAt: timestamp("validated_at", { withTimezone: true }),
+    releasedAt: timestamp("released_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+// Phase 5a: the AI investigator's runs and every tool call it made (audit trail).
+export const investigations = pgTable("investigations", {
+    id: serial("id").primaryKey(),
+    incidentId: integer("incident_id").notNull().references(() => incidents.id, { onDelete: "cascade" }),
+    kioskId: integer("kiosk_id").references(() => kiosks.id, { onDelete: "set null" }),
+    storeId: integer("store_id").references(() => stores.id, { onDelete: "set null" }),
+    trigger: text("trigger").notNull(), // auto | escalation | manual
+    requestedBy: integer("requested_by").references(() => users.id),
+    status: text("status").notNull().default("queued"), // queued | running | done | failed | stopped
+    model: text("model"),
+    findings: jsonb("findings"),
+    classification: text("classification"), // L1 | L2
+    stopReason: text("stop_reason"),
+    error: text("error"),
+    toolCalls: integer("tool_calls").notNull().default(0),
+    inputTokens: integer("input_tokens").notNull().default(0),
+    outputTokens: integer("output_tokens").notNull().default(0),
+    cacheReadTokens: integer("cache_read_tokens").notNull().default(0),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    startedAt: timestamp("started_at", { withTimezone: true }),
+    finishedAt: timestamp("finished_at", { withTimezone: true }),
+});
+
+export const investigationSteps = pgTable("investigation_steps", {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    investigationId: integer("investigation_id").notNull().references(() => investigations.id, { onDelete: "cascade" }),
+    seq: integer("seq").notNull(),
+    tool: text("tool").notNull(),
+    input: jsonb("input"),
+    ok: boolean("ok").notNull(),
+    result: jsonb("result"),
+    resultSha256: text("result_sha256"),
+    resultBytes: integer("result_bytes"),
+    durationMs: integer("duration_ms"),
+    at: timestamp("at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => ({
+    seqIdx: uniqueIndex("investigation_steps_investigation_id_seq_key").on(t.investigationId, t.seq),
+}));
+
+export const featureSwitches = pgTable("feature_switches", {
+    name: text("name").primaryKey(),
+    enabled: boolean("enabled").notNull(),
+    updatedBy: integer("updated_by").references(() => users.id),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+// Phase 4d: authenticator secrets for the remote desktop step-up check.
+export const userMfa = pgTable("user_mfa", {
+    userId: integer("user_id").primaryKey().references(() => users.id, { onDelete: "cascade" }),
+    secret: text("secret").notNull(),
+    confirmedAt: timestamp("confirmed_at", { withTimezone: true }),
+    lastCounter: bigint("last_counter", { mode: "number" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+// Phase 4d: remote desktop sessions brokered by StackLens (D10).
+export const remoteSessions = pgTable("remote_sessions", {
+    id: serial("id").primaryKey(),
+    kioskId: integer("kiosk_id").notNull().references(() => kiosks.id, { onDelete: "cascade" }),
+    incidentId: integer("incident_id").references(() => incidents.id, { onDelete: "set null" }),
+    storeId: integer("store_id"),
+    requestedBy: integer("requested_by").references(() => users.id),
+    reason: text("reason").notNull(),
+    protocol: text("protocol").notNull().default("vnc"),
+    maxMinutes: integer("max_minutes").notNull(),
+    status: text("status").notNull().default("requested"),
+    executionId: integer("execution_id"),
+    mfaCheckedAt: timestamp("mfa_checked_at", { withTimezone: true }).notNull(),
+    viewerTokenSha256: text("viewer_token_sha256").notNull(),
+    viewerTokenUsedAt: timestamp("viewer_token_used_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    beginAt: timestamp("begin_at", { withTimezone: true }),
+    agentConnectedAt: timestamp("agent_connected_at", { withTimezone: true }),
+    viewerConnectedAt: timestamp("viewer_connected_at", { withTimezone: true }),
+    endsAt: timestamp("ends_at", { withTimezone: true }),
+    endedAt: timestamp("ended_at", { withTimezone: true }),
+    endedBy: integer("ended_by").references(() => users.id),
+    endReason: text("end_reason"),
+    bytesToViewer: bigint("bytes_to_viewer", { mode: "number" }).notNull().default(0),
+    bytesFromViewer: bigint("bytes_from_viewer", { mode: "number" }).notNull().default(0),
+    result: jsonb("result"),
+});
+
+// Phase 4: each kiosk's normal CPU and memory from its own live samples (S5 baselines).
+export const kioskBaselines = pgTable("kiosk_baselines", {
+    kioskId: integer("kiosk_id").notNull().references(() => kiosks.id, { onDelete: "cascade" }),
+    metric: text("metric").notNull(), // cpu | mem
+    mean: doublePrecision("mean").notNull(),
+    sd: doublePrecision("sd").notNull(),
+    n: integer("n").notNull(),
+    firstAt: timestamp("first_at", { withTimezone: true }),
+    lastAt: timestamp("last_at", { withTimezone: true }),
+    warm: boolean("warm").notNull().default(false),
+    computedAt: timestamp("computed_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => ({
+    pk: uniqueIndex("kiosk_baselines_pkey").on(t.kioskId, t.metric),
+}));
+
+// Phase 4: approved runbooks, versioned so an AI brief can cite the exact version it used.
+export const runbooks = pgTable("runbooks", {
+    id: serial("id").primaryKey(),
+    incidentType: text("incident_type").notNull(),
+    version: integer("version").notNull(),
+    scenario: text("scenario"),
+    title: text("title").notNull(),
+    summary: text("summary").notNull(),
+    confirm: jsonb("confirm").notNull().default([]),
+    nextCheck: text("next_check").notNull(),
+    whoActs: text("who_acts").notNull(), // stacklens | operator | store_staff | technician
+    steps: jsonb("steps").notNull().default([]),
+    escalateWhen: jsonb("escalate_when").notNull().default([]),
+    approvedBy: text("approved_by"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => ({
+    typeVersionIdx: uniqueIndex("runbooks_incident_type_version_key").on(t.incidentType, t.version),
+}));
 
 // Type exports
 export type User = typeof users.$inferSelect;

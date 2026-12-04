@@ -8,3 +8,9 @@ test-uploads
 data/database/*.db
 data/database/*.db-*
 .vite
+
+# Command signing key for the kiosk POC (generated on first start)
+data/keys/
+
+# Local RAG database created by the API at runtime
+rag.db

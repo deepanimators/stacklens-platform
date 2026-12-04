@@ -1,0 +1,112 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="680" height="620" viewBox="0 0 680 620" role="img">
+<title>StackLens: what existed versus what the kiosk POC added</title>
+<desc>Three columns: in the store, the StackLens API, and the web app, plus Postgres below. Existing parts are grey, changed parts are dashed grey, and new kiosk self-healing parts are teal.</desc>
+<style>
+  text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; dominant-baseline: central; }
+  .th { font-size: 14px; font-weight: 500; fill: #2C2C2A; }
+  .ts { font-size: 12px; font-weight: 400; fill: #5F5E5A; }
+  .bg { fill: #FFFFFF; }
+  .frame { fill: none; stroke: #B4B2A9; stroke-width: 0.5; stroke-dasharray: 4 4; }
+  .arr { stroke: #5F5E5A; stroke-width: 1.5; fill: none; }
+  .gray rect, rect.gray { fill: #F1EFE8; stroke: #5F5E5A; }
+  .gray .th { fill: #444441; } .gray .ts { fill: #5F5E5A; }
+  .teal rect, rect.teal { fill: #E1F5EE; stroke: #0F6E56; }
+  .teal .th { fill: #085041; } .teal .ts { fill: #0F6E56; }
+  @media (prefers-color-scheme: dark) {
+    .bg { fill: #1F1E1D; }
+    .th { fill: #F1EFE8; } .ts { fill: #B4B2A9; }
+    .frame { stroke: #5F5E5A; }
+    .arr { stroke: #B4B2A9; }
+    .gray rect, rect.gray { fill: #444441; stroke: #B4B2A9; }
+    .gray .th { fill: #D3D1C7; } .gray .ts { fill: #B4B2A9; }
+    .teal rect, rect.teal { fill: #085041; stroke: #5DCAA5; }
+    .teal .th { fill: #9FE1CB; } .teal .ts { fill: #5DCAA5; }
+  }
+</style>
+<defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path class="arr" d="M2 1L8 5L2 9" stroke-linecap="round" stroke-linejoin="round"/></marker></defs>
+<rect class="bg" x="0" y="0" width="680" height="620"/>
+
+<rect class="frame" x="20" y="40" width="170" height="456" rx="16"/>
+<text class="th" x="105" y="62" text-anchor="middle">In the store</text>
+<rect class="frame" x="210" y="40" width="260" height="456" rx="16"/>
+<text class="th" x="340" y="62" text-anchor="middle">StackLens API</text>
+<rect class="frame" x="490" y="40" width="170" height="456" rx="16"/>
+<text class="th" x="575" y="62" text-anchor="middle">Web app</text>
+
+<g class="teal"><rect x="35" y="80" width="140" height="164" rx="8" stroke-width="0.5"/>
+<text class="th" x="105" y="104" text-anchor="middle">Edge agent (Go)</text>
+<text class="ts" x="105" y="132" text-anchor="middle">Health checks</text>
+<text class="ts" x="105" y="152" text-anchor="middle">Offline buffer</text>
+<text class="ts" x="105" y="172" text-anchor="middle">Journal and lock</text>
+<text class="ts" x="105" y="192" text-anchor="middle">Runs signed fixes</text></g>
+<g class="teal"><rect x="35" y="254" width="140" height="48" rx="8" stroke-width="0.5"/>
+<text class="th" x="105" y="270" text-anchor="middle">Reference kiosk</text>
+<text class="ts" x="105" y="289" text-anchor="middle">Stands in for POS</text></g>
+<g class="teal"><rect x="35" y="312" width="140" height="48" rx="8" stroke-width="0.5"/>
+<text class="th" x="105" y="328" text-anchor="middle">Mock payment</text>
+<text class="ts" x="105" y="347" text-anchor="middle">Lock, idle check</text></g>
+<g class="teal"><rect x="35" y="370" width="140" height="48" rx="8" stroke-width="0.5"/>
+<text class="th" x="105" y="386" text-anchor="middle">Fault kit</text>
+<text class="ts" x="105" y="405" text-anchor="middle">Injects faults</text></g>
+
+<g class="teal"><rect x="225" y="80" width="230" height="48" rx="8" stroke-width="0.5"/>
+<text class="th" x="340" y="96" text-anchor="middle">Agent intake and fleet</text>
+<text class="ts" x="340" y="115" text-anchor="middle">Enrol, telemetry, replay</text></g>
+<g class="teal"><rect x="225" y="138" width="230" height="48" rx="8" stroke-width="0.5"/>
+<text class="th" x="340" y="154" text-anchor="middle">Incident rules and alerts</text>
+<text class="ts" x="340" y="173" text-anchor="middle">Store correlation, outbox</text></g>
+<g class="teal"><rect x="225" y="196" width="230" height="48" rx="8" stroke-width="0.5"/>
+<text class="th" x="340" y="212" text-anchor="middle">Recovery engine</text>
+<text class="ts" x="340" y="231" text-anchor="middle">Signed commands, approvals</text></g>
+<g class="gray"><rect x="225" y="254" width="230" height="48" rx="8" stroke-width="0.5"/>
+<text class="th" x="340" y="270" text-anchor="middle">Log upload and analysis</text>
+<text class="ts" x="340" y="289" text-anchor="middle">Parse, detect errors</text></g>
+<g class="gray"><rect x="225" y="312" width="230" height="48" rx="8" stroke-width="0.5"/>
+<text class="th" x="340" y="328" text-anchor="middle">AI and RAG suggestions</text>
+<text class="ts" x="340" y="347" text-anchor="middle">ML training, predictions</text></g>
+<g class="gray"><rect x="225" y="370" width="230" height="48" rx="8" stroke-width="0.5"/>
+<text class="th" x="340" y="386" text-anchor="middle">Jira, Slack, PagerDuty</text>
+<text class="ts" x="340" y="405" text-anchor="middle">Reused for incident alerts</text></g>
+<g class="gray"><rect x="225" y="428" width="230" height="48" rx="8" stroke-width="1" stroke-dasharray="4 3"/>
+<text class="th" x="340" y="444" text-anchor="middle">POS event intake</text>
+<text class="ts" x="340" y="463" text-anchor="middle">Ingest key added</text></g>
+
+<g class="teal"><rect x="505" y="80" width="140" height="48" rx="8" stroke-width="0.5"/>
+<text class="th" x="575" y="96" text-anchor="middle">Fleet and kiosks</text>
+<text class="ts" x="575" y="115" text-anchor="middle">Health, lock state</text></g>
+<g class="teal"><rect x="505" y="138" width="140" height="48" rx="8" stroke-width="0.5"/>
+<text class="th" x="575" y="154" text-anchor="middle">Incidents</text>
+<text class="ts" x="575" y="173" text-anchor="middle">Approvals, timeline</text></g>
+<g class="teal"><rect x="505" y="196" width="140" height="48" rx="8" stroke-width="0.5"/>
+<text class="th" x="575" y="212" text-anchor="middle">Playbooks</text>
+<text class="ts" x="575" y="231" text-anchor="middle">Dry run, modes</text></g>
+<g class="gray"><rect x="505" y="254" width="140" height="48" rx="8" stroke-width="0.5"/>
+<text class="th" x="575" y="270" text-anchor="middle">Error analysis</text>
+<text class="ts" x="575" y="289" text-anchor="middle">Uploads, dashboards</text></g>
+<g class="gray"><rect x="505" y="312" width="140" height="48" rx="8" stroke-width="0.5"/>
+<text class="th" x="575" y="328" text-anchor="middle">AI suggestions</text>
+<text class="ts" x="575" y="347" text-anchor="middle">Training, models</text></g>
+<g class="gray"><rect x="505" y="370" width="140" height="48" rx="8" stroke-width="1" stroke-dasharray="4 3"/>
+<text class="th" x="575" y="386" text-anchor="middle">KPI dashboard</text>
+<text class="ts" x="575" y="405" text-anchor="middle">Updated</text></g>
+<g class="gray"><rect x="505" y="428" width="140" height="48" rx="8" stroke-width="1" stroke-dasharray="4 3"/>
+<text class="th" x="575" y="444" text-anchor="middle">Integrations admin</text>
+<text class="ts" x="575" y="463" text-anchor="middle">Updated</text></g>
+
+<line class="arr" x1="177" y1="100" x2="222" y2="100" marker-end="url(#arrow)"/>
+<line class="arr" x1="223" y1="220" x2="178" y2="220" marker-end="url(#arrow)"/>
+
+<g class="gray"><rect x="20" y="516" width="310" height="48" rx="8" stroke-width="0.5"/>
+<text class="th" x="175" y="532" text-anchor="middle">Postgres: existing tables</text>
+<text class="ts" x="175" y="551" text-anchor="middle">Users, logs, errors, models</text></g>
+<g class="teal"><rect x="350" y="516" width="310" height="48" rx="8" stroke-width="0.5"/>
+<text class="th" x="505" y="532" text-anchor="middle">Postgres: new kiosk tables</text>
+<text class="ts" x="505" y="551" text-anchor="middle">Kiosks, incidents, playbooks, recovery</text></g>
+
+<rect class="gray" x="40" y="584" width="14" height="14" rx="3" stroke-width="0.5"/>
+<text class="ts" x="62" y="591">Already there</text>
+<rect class="gray" x="190" y="584" width="14" height="14" rx="3" stroke-width="1" stroke-dasharray="3 2"/>
+<text class="ts" x="212" y="591">Already there, changed</text>
+<rect class="teal" x="400" y="584" width="14" height="14" rx="3" stroke-width="0.5"/>
+<text class="ts" x="422" y="591">Built for the kiosk POC</text>
+</svg>

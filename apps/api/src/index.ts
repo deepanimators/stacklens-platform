@@ -5,6 +5,20 @@ import rateLimit from "express-rate-limit";
 import multer from "multer";
 import { z } from "zod";
 import { registerRoutes } from "./routes/main-routes.js";
+import { apiAccessGate } from "./middleware/api-access.js";
+import agentRoutes from "./routes/agent-routes.js";
+import fleetRoutes from "./routes/fleet-routes.js";
+import incidentRoutes from "./routes/incident-routes.js";
+import remoteRoutes from "./routes/remote-routes.js";
+import { attachRemoteRelay } from "./services/remote/remote-sessions.js";
+import recoveryRoutes from "./routes/recovery-routes.js";
+import { startRuleEngine } from "./services/incidents/rule-engine.js";
+import { startNotificationSender } from "./services/incidents/notifier.js";
+import { startBriefWorker } from "./services/incidents/brief.js";
+import { startBaselineJob } from "./services/incidents/baselines.js";
+import { startInvestigator } from "./services/incidents/investigator.js";
+import { ensureKioskSchema } from "./database/kiosk-schema.js";
+import { startKioskStatusJobs } from "./services/agent-intake.js";
 import enhancedMlRoutes from "./routes/enhanced-ml-training.js";
 import authRoutes from "./routes/auth-routes.js";
 import jiraRoutes from "./routes/jira-routes.js";
@@ -79,7 +93,7 @@ app.use(cors({
   origin: corsOrigins,
   credentials: true,
   methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-  allowedHeaders: ["Content-Type", "Authorization"]
+  allowedHeaders: ["Content-Type", "Authorization", "X-StackLens-Ingest-Key"]
 }));
 
 // Configure multer for file uploads (used only for fallback, main routes handle uploads)
@@ -102,11 +116,26 @@ const apiLimiter = rateLimit({
   message: { message: "Too many requests, please try again later." },
   standardHeaders: true, // Return rate limit info in `RateLimit-*` headers
   legacyHeaders: false, // Disable `X-RateLimit-*` headers
-  skip: (req) => process.env.NODE_ENV === 'test' && !req.headers['x-test-force-ratelimit'], // Skip rate limiting in test mode unless forced
+  skip: (req) =>
+    req.path.startsWith('/agent/') || // edge agents have their own limiter (path is relative to /api/)
+    (process.env.NODE_ENV === 'test' && !req.headers['x-test-force-ratelimit']), // Skip rate limiting in test mode unless forced
 });
+
+// Edge agents: several kiosks in one store can share an IP, each sending every 15 s.
+const agentLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 600,
+  message: { error: "Too many agent requests, slow down." },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+app.use("/api/agent/", agentLimiter);
 
 // Apply rate limiter to all API routes
 app.use("/api/", apiLimiter);
+
+// Every /api route needs a signed-in user unless it's on the gate's public or ingest list
+app.use(apiAccessGate);
 
 // CRITICAL: Conditional body parsing middleware
 // This applies body parsing to ALL routes EXCEPT file upload routes
@@ -161,10 +190,22 @@ app.use((req: any, res: any, next: any) => {
   try {
     console.log("🔄 Starting server initialization...");
     await ensureIntegrationSchemaCompatibility();
+    await ensureKioskSchema();
     console.log("✅ Database tables initialized");
 
     // Register specific resource routers FIRST
     app.use("/api/auth", authRoutes);
+    app.use("/api/agent", agentRoutes);
+    app.use("/api/fleet", fleetRoutes);
+    app.use("/api/incidents", incidentRoutes);
+    app.use("/api/remote-sessions", remoteRoutes);
+    app.use("/api/recovery", recoveryRoutes);
+    startKioskStatusJobs();
+    startRuleEngine();
+    startNotificationSender();
+    startBriefWorker();
+    startBaselineJob();
+    startInvestigator();
     app.use("/api/ml", mlRoutes);
     app.use("/api/user-training", userTrainingRoutes);
     app.use("/api/database", databaseRouter);
@@ -177,6 +218,8 @@ app.use((req: any, res: any, next: any) => {
 
     // Then register the main catch-all and feature routers
     const server = await registerRoutes(app);
+    // Remote desktop (plan §6 phase 4d): the agent's tunnel and the technician's viewer are upgrades.
+    attachRemoteRelay(server);
 
     console.log("✅ Routes registered successfully (including auth, JIRA, ML, user training, and database management routes)");
 

@@ -24,6 +24,15 @@ export interface WatcherStatus {
     >;
 }
 
+/** Number of newline-terminated lines in a file (0 if it can't be read). */
+function completeLineCount(filePath: string): number {
+    try {
+        return fs.readFileSync(filePath, "utf-8").split("\n").length - 1;
+    } catch {
+        return 0;
+    }
+}
+
 export class LogWatcherService extends EventEmitter {
     private watcher: any = null;
     private watchedFiles: Map<string, number> = new Map(); // filename -> line count
@@ -89,6 +98,7 @@ export class LogWatcherService extends EventEmitter {
             // 🔥 FIX: Convert directories to file paths
             // If paths are directories, watch for .log files in them
             const actualFilePaths: string[] = [];
+            const existingFiles: string[] = [];
 
             for (const filePath of filePaths) {
                 if (fs.existsSync(filePath)) {
@@ -96,24 +106,26 @@ export class LogWatcherService extends EventEmitter {
                     if (stats.isDirectory()) {
                         // Watch all .log files in this directory
                         actualFilePaths.push(path.join(filePath, "*.log"));
+                        for (const name of fs.readdirSync(filePath)) {
+                            if (name.endsWith(".log")) existingFiles.push(path.join(filePath, name));
+                        }
                     } else {
                         actualFilePaths.push(filePath);
+                        existingFiles.push(filePath);
                     }
                 }
             }
 
-            // Initialize line counts for each file
-            for (const filePath of actualFilePaths) {
-                // Skip glob patterns, only count actual files
-                if (fs.existsSync(filePath) && !filePath.includes("*")) {
-                    const lineCount = fs.readFileSync(filePath, "utf-8").split("\n").length;
-                    this.watchedFiles.set(filePath, lineCount);
-                    this.fileStats.set(filePath, {
-                        path: filePath,
-                        lastLineCount: lineCount,
-                        errorCount: 0,
-                    });
-                }
+            // Start every existing file at its current end, so its history isn't reported again as
+            // new errors (files found through the directory glob used to start at line 0).
+            for (const filePath of existingFiles) {
+                const lineCount = completeLineCount(filePath);
+                this.watchedFiles.set(filePath, lineCount);
+                this.fileStats.set(filePath, {
+                    path: filePath,
+                    lastLineCount: lineCount,
+                    errorCount: 0,
+                });
             }
 
             // Import chokidar dynamically to avoid production crashes if missing
@@ -130,6 +142,8 @@ export class LogWatcherService extends EventEmitter {
             // IMPORTANT: Ignore server's own log files to prevent feedback loops
             this.watcher = chokidar.watch(actualFilePaths, {
                 persistent: true,
+                // Existing files are already positioned at their end; "add" is only for new files.
+                ignoreInitial: true,
                 awaitWriteFinish: { stabilityThreshold: 100, pollInterval: 100 },
                 ignored: [
                     '**/server.log',      // Main server log (would cause feedback loop)
@@ -143,6 +157,12 @@ export class LogWatcherService extends EventEmitter {
 
             this.watcher
                 .on("change", (filePath: string) => this.handleFileChange(filePath))
+                .on("add", (filePath: string) => {
+                    // A file created after start: every line in it is new.
+                    this.watchedFiles.set(filePath, 0);
+                    this.fileStats.set(filePath, { path: filePath, lastLineCount: 0, errorCount: 0 });
+                    this.handleFileChange(filePath);
+                })
                 .on("error", (error) => {
                     console.error("[LogWatcherService] Watcher error:", error);
                     this.emit("error", error);
@@ -167,8 +187,11 @@ export class LogWatcherService extends EventEmitter {
             }
 
             const content = fs.readFileSync(filePath, "utf-8");
-            const lines = content.split("\n");
-            const lastLineCount = this.watchedFiles.get(filePath) || 0;
+            // Only complete lines count: the part after the last newline may still be being written.
+            const lines = content.split("\n").slice(0, -1);
+            let lastLineCount = this.watchedFiles.get(filePath) || 0;
+            // A shorter file was truncated or rotated: read it from the start.
+            if (lines.length < lastLineCount) lastLineCount = 0;
             const newLines = lines.slice(lastLineCount);
 
             if (newLines.length === 0) {
@@ -186,7 +209,9 @@ export class LogWatcherService extends EventEmitter {
             // Parse new lines for errors
             const errors: ParsedError[] = [];
 
-            for (const line of newLines) {
+            for (let index = 0; index < newLines.length; index++) {
+                const line = newLines[index].replace(/\r$/, "");
+                const absoluteLine = lastLineCount + index + 1;
                 if (!line.trim()) continue;
 
                 try {
@@ -205,6 +230,7 @@ export class LogWatcherService extends EventEmitter {
                             this.emit("error-detected", {
                                 file: filePath,
                                 error,
+                                lineNumber: absoluteLine,
                                 timestamp: new Date().toISOString(),
                             });
 
@@ -256,7 +282,7 @@ export class LogWatcherService extends EventEmitter {
 
         if (fs.existsSync(filePath)) {
             this.watcher.add(filePath);
-            const lineCount = fs.readFileSync(filePath, "utf-8").split("\n").length;
+            const lineCount = completeLineCount(filePath);
             this.watchedFiles.set(filePath, lineCount);
             this.fileStats.set(filePath, {
                 path: filePath,

@@ -41,6 +41,9 @@ import {
   Database,
   Cable,
   BarChart3,
+  MonitorSmartphone,
+  Siren,
+  Wrench,
 } from "lucide-react";
 import { useLayout } from "@/contexts/layout-context";
 import {
@@ -68,6 +71,10 @@ const secondaryNavigation = [
   { name: "Training Upload", href: "/training-upload", icon: Database },
   { name: "Integration Sync", href: "/integration-sync", icon: Cable },
   { name: "AI Response Quality", href: "/ai-response-quality", icon: BarChart3 },
+  { name: "Fleet", href: "/fleet", icon: MonitorSmartphone },
+  { name: "Incidents", href: "/incidents", icon: Siren },
+  { name: "Playbooks", href: "/playbooks", icon: Wrench },
+  { name: "Kiosk Analytics", href: "/kiosk-analytics", icon: BarChart3 },
   { name: "Add Store & Kiosk", href: "/store-kiosk-management", icon: Shield },
   { name: "Reports", href: "/reports", icon: FileText },
   { name: "Settings", href: "/settings", icon: Settings },

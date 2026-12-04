@@ -23,6 +23,9 @@ import {
   Database,
   Cable,
   BarChart3,
+  MonitorSmartphone,
+  Siren,
+  Wrench,
 } from "lucide-react";
 
 interface SidebarProps {
@@ -40,6 +43,10 @@ const navigation = [
   { name: "Integration Sync", href: "/integration-sync", icon: Cable },
   { name: "AI Response Quality", href: "/ai-response-quality", icon: BarChart3 },
   // { name: "Predictive Insights", href: "/predictive-insights", icon: Brain },
+  { name: "Fleet", href: "/fleet", icon: MonitorSmartphone },
+  { name: "Incidents", href: "/incidents", icon: Siren },
+  { name: "Playbooks", href: "/playbooks", icon: Wrench },
+  { name: "Kiosk Analytics", href: "/kiosk-analytics", icon: BarChart3 },
   { name: "Add Store & Kiosk", href: "/store-kiosk-management", icon: Shield },
   { name: "Reports", href: "/reports", icon: FileText },
   { name: "Settings", href: "/settings", icon: Settings },
