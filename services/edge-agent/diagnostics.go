@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"io"
 	"log"
-	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -58,7 +57,7 @@ func redact(s string) (string, int) {
 
 // tailLines reads the last n lines of a file without reading all of it.
 func tailLines(path string, n int) ([]string, error) {
-	f, err := os.Open(path)
+	f, err := openShared(path)
 	if err != nil {
 		return nil, err
 	}

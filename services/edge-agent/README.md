@@ -13,6 +13,17 @@ GOOS=windows GOARCH=amd64 go build -o bin/stacklens-agent.exe .
 GOOS=linux GOARCH=amd64 go build -o bin/stacklens-agent-linux .
 ```
 
+To run the agent's tests on a Windows machine without Go installed, build the test binary and run it
+there:
+
+```bash
+GOOS=windows GOARCH=amd64 go test -c -o bin/stacklens-agent-tests.exe .
+```
+
+```bash
+stacklens-agent-tests.exe -test.v
+```
+
 ## Enrol and run
 
 1. In StackLens, open **Fleet → Enrol kiosk**, pick the store and kiosk number, and copy the command.
@@ -64,6 +75,10 @@ Values here override the server's monitoring profile.
 - **App log:** new lines containing error, fatal, exception, panic or critical become `app_error`
   events (at most 20 a second). Card numbers, track data, email addresses, phone numbers, PINs, CVVs
   and secrets are replaced (`[card]`, `[email]`, `[redacted]`) before the line leaves the kiosk.
+  The agent follows one fixed path. It never stops the app rotating its log: on Windows it opens the
+  file with delete sharing, so the app can rename or delete it while the agent reads it. After a
+  rename it finishes the old file's last lines, then reads the new file from the start; truncation
+  works too. What the app's log must look like is in `docs/kiosk-app-integration.md`.
 - **Watched processes:** a process name (`KioskApp.exe`), or `cmd:<text>` to match part of the
   command line, for apps that run inside java, python or node, where the name alone isn't unique
   (for example `cmd:reference-kiosk/server.mjs`). A missing process is an app crash (S1).
